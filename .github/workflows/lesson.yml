@@ -83,7 +83,7 @@ jobs:
   shard:
     needs: fetch
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 355
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.fetch.outputs.matrix) }}
@@ -112,6 +112,7 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
           pip install -q -U faster-whisper numpy
       - name: Transcribe chunks
+        timeout-minutes: 330
         env:
           SHARD: ${{ matrix.shard }}
           LESSON_MODEL: ${{ inputs.model }}
