@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Link(s) -> transcript.txt (+ screen frames). Runs on a GitHub runner; nothing is kept except ./out."""
+import json, os, re, shutil, subprocess, sys, urllib.parse, urllib.request
+from pathlib import Path
+
+OUT, WORK = Path("out"), Path("work")
+MEDIA = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4a", ".mp3", ".wav", ".flac", ".ogg", ".ts", ".m4v"}
+VIDEO = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".ts", ".m4v"}
+MODELS = {"turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo", "large": "Systran/faster-whisper-large-v3",
+          "medium": "Systran/faster-whisper-medium", "small": "Systran/faster-whisper-small"}
+FRAMES = os.environ.get("LESSON_FRAMES", "true").lower() == "true"
+
+
+def run(cmd, **kw):
+    print("$", " ".join(str(c) for c in cmd)[:200], flush=True)
+    return subprocess.run(cmd, **kw)
+
+
+def safe(s):
+    return re.sub(r'[\\/:*?"<>|\s]+', "_", s).strip("_")[:90] or "lesson"
+
+
+def mmss(t):
+    t = int(t)
+    h, r = divmod(t, 3600)
+    m, s = divmod(r, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def fetch_yandex(url, dest):
+    api = "https://cloud-api.yandex.net/v1/disk/public/resources?limit=500&public_key=" + urllib.parse.quote(url, safe="")
+    d = json.load(urllib.request.urlopen(api))
+    items = [d] if d.get("type") == "file" else d.get("_embedded", {}).get("items", [])
+    got = []
+    for it in items:
+        if it.get("type") == "file" and Path(it["name"]).suffix.lower() in MEDIA:
+            p = dest / safe(it["name"])
+            run(["curl", "-L", "-sS", "--fail", "-o", str(p), it["file"]], check=True)
+            got.append(p)
+    return got
+
+
+def fetch(url, dest):
+    """-> list of local media files (or [] with subs handled elsewhere)."""
+    dest.mkdir(parents=True, exist_ok=True)
+    if re.search(r"(disk\.yandex\.\w+|yadi\.sk)", url):
+        return fetch_yandex(url, dest)
+    if "drive.google.com" in url or "docs.google.com" in url:
+        if "/folders/" in url:
+            run(["gdown", "--folder", url, "-O", str(dest)])
+        else:
+            run(["gdown", "--fuzzy", url, "-O", str(dest) + "/"])
+        return sorted(p for p in dest.rglob("*") if p.suffix.lower() in MEDIA)
+    # yt-dlp (YouTube, Vimeo, Kinescope, ... and many direct links)
+    outtpl = str(dest / "%(playlist_index|)s%(playlist_index& - |)s%(title).80s.%(ext)s")
+    fmt = "bv*[height<=720]+ba/b[height<=720]/b" if FRAMES else "ba/b"
+    r = run(["yt-dlp", "--yes-playlist", "-f", fmt, "--restrict-filenames", "-o", outtpl, url])
+    files = sorted(p for p in dest.rglob("*") if p.suffix.lower() in MEDIA)
+    if not files:  # last resort: plain file download
+        name = safe(Path(urllib.parse.urlparse(url).path).name or "file") 
+        p = dest / (name if Path(name).suffix else name + ".mp4")
+        if run(["curl", "-L", "-sS", "--fail", "-o", str(p), url]).returncode == 0 and p.stat().st_size > 10000:
+            files = [p]
+    return files
+
+
+def subs_first(url, dest):
+    """Ready subtitles (yt-dlp) -> list of (name, text) or []."""
+    run(["yt-dlp", "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", "ru.*,ru,tg,en.*,en",
+         "--sub-format", "vtt", "--restrict-filenames", "-o", str(dest / "%(title).80s"), url])
+    res = []
+    for v in sorted(dest.glob("*.vtt")):
+        lines, last = [], ""
+        t = 0
+        for ln in v.read_text(encoding="utf-8", errors="ignore").splitlines():
+            m = re.match(r"(\d+):(\d+):(\d+)\.\d+ -->", ln)
+            if m:
+                t = int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3]); continue
+            ln = re.sub(r"<[^>]+>", "", ln).strip()
+            if ln and not ln.startswith(("WEBVTT", "Kind:", "Language:", "NOTE")) and ln != last:
+                lines.append((t, ln)); last = ln
+        if lines:
+            res.append((v.stem, lines))
+    return res
+
+
+def audio_np(path):
+    import numpy as np
+    raw = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+                         check=True, stdout=subprocess.PIPE).stdout
+    return np.frombuffer(raw, dtype=np.float32)
+
+
+def write_transcript(d, name, segs):
+    """segs: list of (start_sec, text). Timestamp every ~minute."""
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / "transcript.txt", "w", encoding="utf-8") as f:
+        f.write(f"# {name}\n\n")
+        mark = -60
+        for t, text in segs:
+            if t - mark >= 60:
+                f.write(f"\n[{mmss(t)}]\n"); mark = t
+            f.write(text + " ")
+        f.write("\n")
+
+
+def frames(video, d):
+    fd = d / "frames"; fd.mkdir(parents=True, exist_ok=True)
+    r = subprocess.run(["ffmpeg", "-nostdin", "-i", str(video), "-vf",
+                        "select='gt(scene,0.3)+isnan(prev_selected_t)',scale=1280:-2,showinfo", "-vsync", "vfr", "-q:v", "4",
+                        str(fd / "f%05d.jpg")], capture_output=True, text=True)
+    times = [float(x) for x in re.findall(r"pts_time:([\d.]+)", r.stderr)]
+    files = sorted(fd.glob("f*.jpg"))
+    for i, f in enumerate(files):
+        t = times[i] if i < len(times) else 0
+        f.rename(fd / f"{int(t // 60):03d}m{int(t % 60):02d}s_{i:04d}.jpg")
+    files = sorted(fd.glob("*.jpg"))
+    if len(files) > 250:  # keep evenly spaced subset
+        keep = set(files[:: len(files) // 250 + 1])
+        for f in files:
+            if f not in keep: f.unlink()
+    print("frames:", len(list(fd.glob('*.jpg'))))
+
+
+def main():
+    urls = [u.strip() for u in os.environ["LESSON_URLS"].splitlines() if u.strip()]
+    model_id = MODELS.get(os.environ.get("LESSON_MODEL", "turbo"), os.environ.get("LESSON_MODEL"))
+    OUT.mkdir(exist_ok=True)
+    model = None
+    for ui, url in enumerate(urls, 1):
+        w = WORK / f"u{ui}"
+        try:
+            files = fetch(url, w / "media")
+            # 1) subtitles ready? (only for yt-dlp-supported sites, no heavy work)
+            sub_dir = w / "subs"; sub_dir.mkdir(parents=True, exist_ok=True)
+            subs = [] if re.search(r"(yandex|yadi\.sk|drive\.google)", url) else subs_first(url, sub_dir)
+            if not files:
+                print("NO MEDIA for", url, file=sys.stderr); continue
+            for fi, f in enumerate(files, 1):
+                name = safe(f.stem)
+                d = OUT / f"{ui:02d}-{fi:02d}-{name}"
+                if subs and len(files) == 1:
+                    write_transcript(d, name, subs[0][1]); print("used ready subtitles:", name)
+                else:
+                    if model is None:
+                        from faster_whisper import WhisperModel
+                        model = WhisperModel(model_id, device="cpu", compute_type="int8", cpu_threads=os.cpu_count())
+                    sg, info = model.transcribe(audio_np(f), vad_filter=True, beam_size=1, condition_on_previous_text=False)
+                    segs = []
+                    for s in sg:
+                        segs.append((s.start, s.text.strip()))
+                        if len(segs) % 100 == 0: print(f"  {name}: {mmss(s.end)} / {mmss(info.duration)}", flush=True)
+                    write_transcript(d, name, segs)
+                    (d / "info.txt").write_text(f"lang={info.language} duration={mmss(info.duration)} model={model_id}\n")
+                if FRAMES and f.suffix.lower() in VIDEO:
+                    frames(f, d)
+                f.unlink(missing_ok=True)  # no traces
+        except Exception as e:
+            print("FAILED", url, repr(e), file=sys.stderr)
+        finally:
+            shutil.rmtree(w, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

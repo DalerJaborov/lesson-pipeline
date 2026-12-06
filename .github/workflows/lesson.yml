@@ -1,0 +1,45 @@
+name: lesson
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Link(s) to the lesson, one per line (YouTube, Yandex.Disk, Google Drive, direct link...)"
+        required: true
+      model:
+        description: "turbo | small | medium | large"
+        default: "turbo"
+      frames:
+        description: "Extract screen frames at scene changes (true/false)"
+        default: "true"
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          pip install -q -U yt-dlp faster-whisper gdown numpy
+      - name: Process
+        env:
+          LESSON_URLS: ${{ inputs.url }}
+          LESSON_MODEL: ${{ inputs.model }}
+          LESSON_FRAMES: ${{ inputs.frames }}
+        run: python pipeline.py
+      - name: Encrypt
+        if: always()
+        env:
+          LESSON_PASS: ${{ secrets.LESSON_PASS }}
+        run: |
+          mkdir -p out && tar czf result.tgz out
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:LESSON_PASS -in result.tgz -out result.enc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result
+          path: result.enc
+          retention-days: 1
