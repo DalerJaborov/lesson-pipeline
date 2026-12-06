@@ -27,7 +27,7 @@ def log(*a):
 
 
 def run(cmd, **kw):
-    log("$", " ".join(str(c) for c in cmd)[:180])
+    log("$", re.sub(r" -p\S+", " -p***", " ".join(str(c) for c in cmd))[:180])
     return subprocess.run(cmd, **kw)
 
 
@@ -313,14 +313,14 @@ class Course:
                 self.other.append(f"{rel}  (archive not opened)")
                 return
             files = sorted((x for x in ex.rglob("*") if x.is_file()), key=lambda x: natkey(x.relative_to(ex)))
-            skipped = []
+            useful = [x for x in files if x.suffix.lower() in MEDIA or x.suffix.lower() in ARCH]
+            if not useful:  # code / data archive: just list it, do not copy hundreds of files
+                names = [str(x.relative_to(ex)) for x in files]
+                self.other.append(f"{rel}: archive without lessons, {len(names)} files, e.g. " + ", ".join(names[:6]))
+                return
             for x in files:
-                if x.suffix.lower() in MEDIA or x.suffix.lower() in ARCH or x.suffix.lower() in DOCS:
+                if x.suffix.lower() in MEDIA or x.suffix.lower() in ARCH or x.suffix.lower() in {".docx", ".txt", ".md", ".pdf", ".pptx"}:
                     self.handle(x, Path(rel).with_suffix("") / x.relative_to(ex), tmp, depth + 1)
-                else:
-                    skipped.append(str(x.relative_to(ex)))
-            if skipped:
-                self.other.append(f"{rel}: {len(skipped)} other files (code/data), e.g. " + ", ".join(skipped[:5]))
         elif suf in MEDIA:
             if is_media(p):
                 self.lesson(p, rel.name if isinstance(rel, Path) else rel)
