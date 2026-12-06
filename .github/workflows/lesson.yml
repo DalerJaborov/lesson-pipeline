@@ -34,12 +34,15 @@ jobs:
       - name: Download, cut audio, frames
         id: go
         env:
-          LESSON_URL: ${{ inputs.url }}
+          LESSON_URL_ENC: ${{ inputs.url }}
+          LESSON_PASS: ${{ secrets.LESSON_PASS }}
           LESSON_FRAMES: ${{ inputs.frames }}
         run: |
           mkdir -p out
-          python -u fetch.py 2>&1 | tee fetch.log
-          test "${PIPESTATUS[0]}" -eq 0
+          LESSON_URL="$(printf '%s' "$LESSON_URL_ENC" | openssl enc -d -aes-256-cbc -pbkdf2 -a -A -pass env:LESSON_PASS)"
+          echo "::add-mask::$LESSON_URL"
+          export LESSON_URL
+          python -u fetch.py > fetch.log 2>&1
       - name: Collect log
         if: always()
         run: mkdir -p out/_logs && cp fetch.log out/_logs/fetch.txt 2>/dev/null || true
@@ -56,18 +59,24 @@ jobs:
           name: fail-result
           path: result.enc
           retention-days: 1
+      - name: Encrypt intermediate files
+        env:
+          LESSON_PASS: ${{ secrets.LESSON_PASS }}
+        run: |
+          tar czf base.tgz out meta.json
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:LESSON_PASS -in base.tgz -out base.enc
+          tar czf audio.tgz audio
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:LESSON_PASS -in audio.tgz -out audio.enc
       - uses: actions/upload-artifact@v4
         with:
           name: base
-          path: |
-            out
-            meta.json
+          path: base.enc
           retention-days: 1
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: audio
-          path: audio
+          path: audio.enc
           retention-days: 1
           if-no-files-found: error
 
@@ -87,7 +96,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: audio
-          path: audio
+          path: enc
+      - name: Decrypt audio
+        env:
+          LESSON_PASS: ${{ secrets.LESSON_PASS }}
+        run: |
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:LESSON_PASS -in enc/audio.enc -out audio.tgz
+          tar xzf audio.tgz
       - uses: actions/cache@v4
         with:
           path: ~/.cache/huggingface
@@ -103,16 +118,20 @@ jobs:
           LESSON_LANG: ${{ inputs.lang }}
         run: |
           mkdir -p parts
-          python -u shard.py 2>&1 | tee shard.log
-          test "${PIPESTATUS[0]}" -eq 0
-      - name: Collect log
+          python -u shard.py > shard.log 2>&1
+      - name: Encrypt parts
         if: always()
-        run: mkdir -p parts && cp shard.log parts/log-${{ matrix.shard }}.txt 2>/dev/null || true
+        env:
+          LESSON_PASS: ${{ secrets.LESSON_PASS }}
+        run: |
+          mkdir -p parts && cp shard.log parts/log-${{ matrix.shard }}.txt 2>/dev/null || true
+          tar czf part.tgz parts
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:LESSON_PASS -in part.tgz -out part-${{ matrix.shard }}.enc
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: part-${{ matrix.shard }}
-          path: parts
+          path: part-${{ matrix.shard }}.enc
           retention-days: 1
           if-no-files-found: ignore
 
@@ -126,15 +145,22 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: base
-          path: .
+          path: enc
       - uses: actions/download-artifact@v4
         with:
           pattern: part-*
-          path: parts
+          path: enc
           merge-multiple: true
-      - name: Merge texts
+      - name: Decrypt and merge texts
+        env:
+          LESSON_PASS: ${{ secrets.LESSON_PASS }}
         run: |
-          python -u merge.py 2>&1 | tee merge.log
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:LESSON_PASS -in enc/base.enc -out base.tgz && tar xzf base.tgz
+          mkdir -p parts
+          for f in enc/part-*.enc; do
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:LESSON_PASS -in "$f" -out p.tgz && tar xzf p.tgz --strip-components=1 -C parts
+          done
+          python -u merge.py > merge.log 2>&1
           mkdir -p out/_logs && cp parts/log-*.txt out/_logs/ 2>/dev/null || true
           cp merge.log out/_logs/merge.txt
       - name: Pack (encrypted)
