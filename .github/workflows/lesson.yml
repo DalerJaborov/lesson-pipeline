@@ -8,6 +8,9 @@ on:
       model:
         description: "turbo | small | medium | large"
         default: "turbo"
+      lang:
+        description: "auto | ru | tg | en ..."
+        default: "auto"
       frames:
         description: "Extract screen frames at scene changes (true/false)"
         default: "true"
@@ -28,6 +31,7 @@ jobs:
         env:
           LESSON_URLS: ${{ inputs.url }}
           LESSON_MODEL: ${{ inputs.model }}
+          LESSON_LANG: ${{ inputs.lang }}
           LESSON_FRAMES: ${{ inputs.frames }}
         run: |
           mkdir -p out

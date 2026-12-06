@@ -4,8 +4,8 @@ import json, os, re, shutil, subprocess, sys, urllib.parse, urllib.request
 from pathlib import Path
 
 OUT, WORK = Path("out"), Path("work")
-MEDIA = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4a", ".mp3", ".wav", ".flac", ".ogg", ".ts", ".m4v"}
-VIDEO = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".ts", ".m4v"}
+MEDIA = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4a", ".mp3", ".wav", ".flac", ".ogg", ".m4v"}
+VIDEO = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"}
 MODELS = {"turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo", "large": "Systran/faster-whisper-large-v3",
           "medium": "Systran/faster-whisper-medium", "small": "Systran/faster-whisper-small"}
 FRAMES = os.environ.get("LESSON_FRAMES", "true").lower() == "true"
@@ -154,6 +154,23 @@ def audio_np(path):
     return np.frombuffer(raw, dtype=np.float32)
 
 
+LANGS = ["ru", "tg", "en", "uz", "fa", "tr", "ar"]
+
+
+def pick_lang(model, audio):
+    forced = os.environ.get("LESSON_LANG", "auto").strip().lower()
+    if forced and forced != "auto":
+        return forced
+    try:
+        _, _, probs = model.detect_language(audio, language_detection_segments=5)
+        best = max((p for p in probs if p[0] in LANGS), key=lambda p: p[1])
+        print("language guess:", best, flush=True)
+        return best[0]
+    except Exception as e:
+        print("language detect failed, using ru:", repr(e), flush=True)
+        return "ru"
+
+
 def write_transcript(d, name, segs):
     """segs: list of (start_sec, text). Timestamp every ~minute."""
     d.mkdir(parents=True, exist_ok=True)
@@ -200,6 +217,7 @@ def main():
             if not files:
                 print("NO MEDIA for", url, file=sys.stderr); continue
             for fi, f in enumerate(files, 1):
+              try:
                 name = safe(f.stem)
                 d = OUT / f"{ui:02d}-{fi:02d}-{name}"
                 if subs and len(files) == 1:
@@ -208,7 +226,8 @@ def main():
                     if model is None:
                         from faster_whisper import WhisperModel
                         model = WhisperModel(model_id, device="cpu", compute_type="int8", cpu_threads=os.cpu_count())
-                    sg, info = model.transcribe(audio_np(f), vad_filter=True, beam_size=1, condition_on_previous_text=False)
+                    au = audio_np(f)
+                    sg, info = model.transcribe(au, language=pick_lang(model, au), vad_filter=True, beam_size=1, condition_on_previous_text=False)
                     segs = []
                     for s in sg:
                         segs.append((s.start, s.text.strip()))
@@ -218,6 +237,8 @@ def main():
                 if FRAMES and f.suffix.lower() in VIDEO:
                     frames(f, d)
                 f.unlink(missing_ok=True)  # no traces
+              except Exception as e:
+                print("FAILED file", f.name, repr(e), file=sys.stderr)
         except Exception as e:
             print("FAILED", url, repr(e), file=sys.stderr)
         finally:
