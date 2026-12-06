@@ -222,7 +222,7 @@ def audio_np(path):
     return np.frombuffer(raw, dtype=np.float32)
 
 
-def pick_lang(model, audio):
+def pick_lang(model, audio, mixed_ok=True):
     forced = os.environ.get("LESSON_LANG", "auto").strip().lower()
     if forced not in ("", "auto"):
         return forced, False
@@ -230,7 +230,7 @@ def pick_lang(model, audio):
         _, _, probs = model.detect_language(audio, language_detection_segments=5)
         top = sorted((p for p in probs if p[0] in LANGS), key=lambda p: -p[1])
         log("language guess:", [(a, round(b, 2)) for a, b in top[:3]])
-        if len(top) > 1 and top[1][1] >= 0.2 and {top[0][0], top[1][0]} == {"ru", "en"}:
+        if mixed_ok and len(top) > 1 and top[1][1] >= 0.2 and {top[0][0], top[1][0]} == {"ru", "en"}:
             return None, True  # mixed Russian/English lesson: detect per chunk
         return top[0][0], False
     except Exception as e:
@@ -255,7 +255,7 @@ def transcribe(path):
 def frames(video, d):
     fd = d / "frames"
     fd.mkdir(parents=True, exist_ok=True)
-    r = subprocess.run(["ffmpeg", "-nostdin", "-i", str(video), "-vf",
+    r = subprocess.run(["ffmpeg", "-nostdin", "-skip_frame", "nokey", "-i", str(video), "-vf",
                         "select='gt(scene,0.3)+isnan(prev_selected_t)',scale=1280:-2,showinfo", "-fps_mode", "vfr", "-q:v", "4",
                         str(fd / "f%05d.jpg")], capture_output=True, text=True)
     times = [float(x) for x in re.findall(r"pts_time:([\d.]+)", r.stderr)]
@@ -381,37 +381,3 @@ def fetch_item(kind, ref, rel, tmp):
          str(md / "%(playlist_index|)s%(playlist_index& - |)s%(title).80s.%(ext)s"), ref])
     files = sorted((x for x in md.rglob("*") if x.suffix.lower() in MEDIA), key=natkey)
     return [(x, x.name, subs[0] if len(files) == 1 and subs else None) for x in files]
-
-
-def main():
-    url = os.environ["LESSON_URL"].strip()
-    idx = int(os.environ.get("LESSON_IDX", "0"))
-    OUT.mkdir(exist_ok=True)
-    log("link", idx + 1, "->", re.sub(r"\?.*", "", url)[:80])
-    name, items = resolve(url)
-    course = Course(name or f"course-{idx + 1}")
-    # documents first (they may hold archive passwords), then the rest in natural order
-    items.sort(key=lambda it: (Path(it[0]).suffix.lower() not in DOCS, natkey(it[0])))
-    log(f"{len(items)} item(s) in '{course.dir.name}'")
-    for n, (rel, kind, ref) in enumerate(items, 1):
-        tmp = WORK / f"i{n}"
-        try:
-            log(f"[{n}/{len(items)}] {rel}")
-            for p, label, subs in fetch_item(kind, ref, Path(rel), tmp):
-                if subs is not None:
-                    course.lesson(p, str(label), subs)
-                    p.unlink(missing_ok=True)
-                else:
-                    course.handle(p, Path(label), tmp)
-        except Exception as e:
-            log("FAILED", rel, repr(e))
-            course.other.append(f"{rel}  (error: {e!r})"[:300])
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
-        if kind == "url":
-            pause(2, 6)  # be polite to the cloud
-    course.finish()
-
-
-if __name__ == "__main__":
-    main()

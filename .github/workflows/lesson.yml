@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       url:
-        description: "Links, one per line (Mail.ru, Yandex.Disk, Google Drive, direct, YouTube/Vimeo...)"
+        description: "ONE link (Mail.ru, Yandex.Disk, Google Drive, direct, YouTube/Vimeo...)"
         required: true
       model:
         description: "turbo | small | medium | large"
@@ -16,25 +16,12 @@ on:
         description: "Extract screen frames at scene changes (true/false)"
         default: "true"
 jobs:
-  prepare:
+  fetch:
+    name: fetch
     runs-on: ubuntu-latest
+    timeout-minutes: 300
     outputs:
-      matrix: ${{ steps.m.outputs.matrix }}
-    steps:
-      - id: m
-        env:
-          URLS: ${{ inputs.url }}
-        run: |
-          echo "matrix=$(printf '%s' "$URLS" | tr -d '\r' | jq -R -s -c 'split("\n")|map(select(length>0))|to_entries|map({i:.key,url:.value})')" >> "$GITHUB_OUTPUT"
-  lesson:
-    needs: prepare
-    runs-on: ubuntu-latest
-    timeout-minutes: 350
-    strategy:
-      fail-fast: false
-      matrix:
-        item: ${{ fromJSON(needs.prepare.outputs.matrix) }}
-    name: link ${{ matrix.item.i }}
+      matrix: ${{ steps.go.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -43,27 +30,121 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg 7zip
-          pip install -q -U yt-dlp faster-whisper gdown numpy
-      - name: Download and transcribe
+          pip install -q -U yt-dlp gdown
+      - name: Download, cut audio, frames
+        id: go
         env:
-          LESSON_URL: ${{ matrix.item.url }}
-          LESSON_IDX: ${{ matrix.item.i }}
-          LESSON_MODEL: ${{ inputs.model }}
-          LESSON_LANG: ${{ inputs.lang }}
+          LESSON_URL: ${{ inputs.url }}
           LESSON_FRAMES: ${{ inputs.frames }}
         run: |
           mkdir -p out
-          python -u pipeline.py 2>&1 | tee out/log.txt
-      - name: Pack (encrypted)
+          python -u fetch.py 2>&1 | tee fetch.log
+          test "${PIPESTATUS[0]}" -eq 0
+      - name: Collect log
         if: always()
+        run: mkdir -p out/_logs && cp fetch.log out/_logs/fetch.txt 2>/dev/null || true
+      - name: Pack on failure (encrypted)
+        if: failure()
         env:
           LESSON_PASS: ${{ secrets.LESSON_PASS }}
         run: |
-          mkdir -p out && tar czf result.tgz out
+          tar czf result.tgz out
           openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:LESSON_PASS -in result.tgz -out result.enc
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fail-result
+          path: result.enc
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: base
+          path: |
+            out
+            meta.json
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audio
+          path: audio
+          retention-days: 1
+          if-no-files-found: error
+
+  shard:
+    needs: fetch
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.fetch.outputs.matrix) }}
+    name: shard ${{ matrix.shard }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: audio
+          path: audio
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-${{ inputs.model }}-v1
+      - name: Install
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          pip install -q -U faster-whisper numpy
+      - name: Transcribe chunks
+        env:
+          SHARD: ${{ matrix.shard }}
+          LESSON_MODEL: ${{ inputs.model }}
+          LESSON_LANG: ${{ inputs.lang }}
+        run: |
+          mkdir -p parts
+          python -u shard.py 2>&1 | tee shard.log
+          test "${PIPESTATUS[0]}" -eq 0
+      - name: Collect log
+        if: always()
+        run: mkdir -p parts && cp shard.log parts/log-${{ matrix.shard }}.txt 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: result-${{ matrix.item.i }}
+          name: part-${{ matrix.shard }}
+          path: parts
+          retention-days: 1
+          if-no-files-found: ignore
+
+  merge:
+    needs: [fetch, shard]
+    if: ${{ always() && needs.fetch.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: base
+          path: .
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: parts
+          merge-multiple: true
+      - name: Merge texts
+        run: |
+          python -u merge.py 2>&1 | tee merge.log
+          mkdir -p out/_logs && cp parts/log-*.txt out/_logs/ 2>/dev/null || true
+          cp merge.log out/_logs/merge.txt
+      - name: Pack (encrypted)
+        env:
+          LESSON_PASS: ${{ secrets.LESSON_PASS }}
+        run: |
+          tar czf result.tgz out
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:LESSON_PASS -in result.tgz -out result.enc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: result
           path: result.enc
           retention-days: 1
