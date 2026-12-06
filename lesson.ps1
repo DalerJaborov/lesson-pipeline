@@ -1,5 +1,5 @@
 # Usage:  .\lesson.ps1 "https://link1" ["https://link2" ...] [-Model turbo|small|medium|large] [-NoFrames]
-param([Parameter(Mandatory, ValueFromRemainingArguments)][string[]]$Url, [string]$Model = "turbo", [string]$Lang = "auto", [switch]$NoFrames)
+param([Parameter(Mandatory, Position=0, ValueFromRemainingArguments)][string[]]$Url, [string]$Model = "turbo", [string]$Lang = "auto", [switch]$NoFrames)
 $ErrorActionPreference = "Stop"
 $Repo = "DalerJaborov/lesson-pipeline"
 $Root = "D:\AI-Tools\lesson-tool"
@@ -20,5 +20,6 @@ tar -xzf "$tmp\result.tgz" -C $dest
 Remove-Item $tmp -Recurse -Force; Remove-Item Env:LESSON_PASS
 gh run delete $id -R $Repo   # no traces on GitHub
 Write-Host "Done -> $dest"
+
 
 
