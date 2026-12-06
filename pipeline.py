@@ -40,9 +40,72 @@ def fetch_yandex(url, dest):
     return got
 
 
+ARCH = {".zip", ".rar", ".7z"}
+
+
+def fetch_mailru(url, dest):
+    """Public cloud.mail.ru link (file or folder) -> downloaded files in dest."""
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    page = urllib.request.urlopen(req, timeout=60).read().decode("utf-8", "replace")
+    base = re.search(r'"weblink_get":\{"count":"\d+","url":"([^"]+)"', page)[1]
+    i = page.find('"list":[{"name"', page.find('"kind":"folder","type":"folder","public"'))
+    items = [(m[1], m[2]) for m in re.finditer(r'\{"name":"([^"]+)","weblink":"([^"]+)","size":\d+', page[i:i + 20000])] if i >= 0 else []
+    if not items:  # single public file
+        m = re.search(r'"weblink":"([^"]+)"', page)
+        if m: items = [(m[1].rsplit("/", 1)[-1], m[1])]
+    got = []
+    for name, wl in items:
+        p = dest / safe(json.loads('"' + name + '"'))
+        run(["curl", "-L", "-sS", "--fail", "-A", "Mozilla/5.0", "-o", str(p), base + "/" + urllib.parse.quote(json.loads('"' + wl + '"'))], check=True)
+        got.append(p)
+    return got
+
+
+def doc_text(p):
+    """Words from a small text/docx/pdf-less file, used as password candidates."""
+    try:
+        if p.suffix.lower() == ".docx":
+            import zipfile
+            x = zipfile.ZipFile(p).read("word/document.xml").decode("utf-8", "ignore")
+            return re.sub(r"<[^>]+>", " ", x)
+        if p.suffix.lower() in {".txt", ".md", ".csv"}:
+            return p.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        pass
+    return ""
+
+
+def expand_archives(files, dest):
+    """Unpack archives; passwords are tried from words found in docs next to them (owner's own files)."""
+    cands = []
+    for f in files:
+        for w in re.split(r"[\s:;,\"'«»()]+", doc_text(f)):
+            if len(w) >= 3 and w.lower() not in {"password", "пароль", "пароля", "архив", "архиву", "для"} and w not in cands:
+                cands.append(w)
+    cands = cands[:60]
+    sz = shutil.which("7zz") or shutil.which("7z")
+    out = list(files)
+    for f in files:
+        if f.suffix.lower() not in ARCH or not sz:
+            continue
+        ex = dest / ("x_" + f.stem)
+        ok = run([sz, "x", "-y", "-p", f"-o{ex}", str(f)], stdin=subprocess.DEVNULL, capture_output=True).returncode == 0
+        for pw in ([] if ok else cands):
+            ex.mkdir(exist_ok=True)
+            if run([sz, "x", "-y", f"-p{pw}", f"-o{ex}", str(f)], capture_output=True).returncode == 0:
+                ok = True; print("archive opened with a password from a neighbouring document:", f.name); break
+        print("archive", f.name, "->", "unpacked" if ok else "NOT unpacked")
+        if ok:
+            out += [p for p in ex.rglob("*") if p.is_file()]
+    return out
+
+
 def fetch(url, dest):
     """-> list of local media files (or [] with subs handled elsewhere)."""
     dest.mkdir(parents=True, exist_ok=True)
+    if "cloud.mail.ru" in url:
+        got = fetch_mailru(url, dest)
+        return [p for p in expand_archives(got, dest) if p.suffix.lower() in MEDIA]
     if re.search(r"(disk\.yandex\.\w+|yadi\.sk)", url):
         return fetch_yandex(url, dest)
     if "drive.google.com" in url or "docs.google.com" in url:
@@ -133,7 +196,7 @@ def main():
             files = fetch(url, w / "media")
             # 1) subtitles ready? (only for yt-dlp-supported sites, no heavy work)
             sub_dir = w / "subs"; sub_dir.mkdir(parents=True, exist_ok=True)
-            subs = [] if re.search(r"(yandex|yadi\.sk|drive\.google)", url) else subs_first(url, sub_dir)
+            subs = [] if re.search(r"(yandex|yadi\.sk|drive\.google|mail\.ru)", url) else subs_first(url, sub_dir)
             if not files:
                 print("NO MEDIA for", url, file=sys.stderr); continue
             for fi, f in enumerate(files, 1):

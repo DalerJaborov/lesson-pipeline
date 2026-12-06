@@ -22,7 +22,7 @@ jobs:
           python-version: "3.12"
       - name: Install
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg 7zip
           pip install -q -U yt-dlp faster-whisper gdown numpy
       - name: Process
         env:
