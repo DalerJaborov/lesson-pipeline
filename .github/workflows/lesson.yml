@@ -29,7 +29,9 @@ jobs:
           LESSON_URLS: ${{ inputs.url }}
           LESSON_MODEL: ${{ inputs.model }}
           LESSON_FRAMES: ${{ inputs.frames }}
-        run: python pipeline.py
+        run: |
+          mkdir -p out
+          python -u pipeline.py 2>&1 | tee out/log.txt
       - name: Encrypt
         if: always()
         env:
@@ -43,3 +45,4 @@ jobs:
           name: result
           path: result.enc
           retention-days: 1
+
