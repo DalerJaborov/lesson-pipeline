@@ -3,6 +3,8 @@
 import json, os
 from pathlib import Path
 
+import numpy as np
+
 import lessonlib as L
 
 
@@ -23,6 +25,12 @@ def main():
             sg, info = model.transcribe(au, language=lang, vad_filter=True, beam_size=2, condition_on_previous_text=False)
             rec["segs"] = [[round(start + s.start, 2), s.text.strip()] for s in sg]
             rec["lang"] = info.language
+            db = float(20 * np.log10(np.sqrt(np.mean(au ** 2)) + 1e-9))
+            rec["db"] = round(db, 1)
+            if not rec["segs"] and db > -45:  # audible but VAD found nothing: try without the filter
+                sg, info = model.transcribe(au, language=lang, vad_filter=False, beam_size=2, condition_on_previous_text=False)
+                rec["segs"] = [[round(start + s.start, 2), s.text.strip()] for s in sg]
+                rec["novad"] = True
         (out / f"{lid}__{idx:03d}.json").write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
         L.log(f"  chunk {n}/{len(todo)} done ({lid} #{idx}, {rec['lang']})")
 

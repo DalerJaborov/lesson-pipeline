@@ -20,11 +20,13 @@ def split_audio(p, lid):
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(p), "-vn", "-ac", "1", "-ar", "16000", str(wav)], check=True)
     dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(wav)],
                                capture_output=True, text=True).stdout.strip() or 0)
-    r = subprocess.run(["ffmpeg", "-nostdin", "-i", str(wav), "-af", "silencedetect=noise=-35dB:d=0.4", "-f", "null", "-"],
+    r = subprocess.run(["ffmpeg", "-nostdin", "-i", str(wav), "-af", "silencedetect=noise=-35dB:d=0.4,volumedetect", "-f", "null", "-"],
                        capture_output=True, text=True)
     starts = [float(x) for x in re.findall(r"silence_start: ([\d.]+)", r.stderr)]
     ends = [float(x) for x in re.findall(r"silence_end: ([\d.]+)", r.stderr)]
     mids = [(a + b) / 2 for a, b in zip(starts, ends)]
+    mv = re.search(r"mean_volume: (-?[\d.]+) dB", r.stderr)
+    mean_db = float(mv[1]) if mv else None
     bounds = [0.0]
     t = CHUNK
     while t < dur - 60:
@@ -41,7 +43,7 @@ def split_audio(p, lid):
                         "-c:a", "libopus", "-b:a", "32k", "-ac", "1", "-ar", "16000", str(AUDIO / f)], check=True)
         chunks.append({"f": f, "s": round(s, 2), "d": round(e - s, 2)})
     wav.unlink(missing_ok=True)
-    return dur, chunks
+    return dur, chunks, mean_db
 
 
 class PCourse(L.Course):
@@ -59,11 +61,16 @@ class PCourse(L.Course):
             rec.update(done=True, dur=dur, row=[lid, L.mmss(dur), "subs", sum(len(x.split()) for _, x in segs)])
             L.log("using ready subtitles:", name)
         else:
-            dur, chunks = split_audio(p, lid)
-            rec.update(dur=dur, chunks=chunks)
+            dur, chunks, mean_db = split_audio(p, lid)
+            rec.update(dur=dur, chunks=chunks, db=mean_db)
             L.log(f"{lid}: {L.mmss(dur)} -> {len(chunks)} chunks")
         if L.FRAMES and p.suffix.lower() in L.VIDEO:
             rec["frames"] = L.frames(p, d)
+            if rec["frames"] and (rec.get("db") is None or rec["db"] < -45):  # (almost) silent screencast: read the screen as text
+                try:
+                    rec["ocr"] = L.ocr_frames(d)
+                except Exception as e:
+                    L.log("ocr failed", repr(e))
         meta["lessons"].append(rec)
         L.log(f"prepared {lid} in {int(time.time() - t0)}s")
 

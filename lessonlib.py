@@ -342,7 +342,7 @@ class Course:
         if not any(self.extras.iterdir()):
             self.extras.rmdir()
         with open(self.dir / "_course.md", "w", encoding="utf-8") as f:
-            f.write(f"# {self.dir.name}\n\n| lesson | length | lang | words | frames | sec |\n|---|---|---|---|---|---|\n")
+            f.write(f"# {self.dir.name}\n\n| lesson | length | lang | words | frames | note |\n|---|---|---|---|---|---|\n")
             for r in self.rows:
                 f.write("| " + " | ".join(str(x) for x in r) + " |\n")
 
@@ -381,3 +381,28 @@ def fetch_item(kind, ref, rel, tmp):
          str(md / "%(playlist_index|)s%(playlist_index& - |)s%(title).80s.%(ext)s"), ref])
     files = sorted((x for x in md.rglob("*") if x.suffix.lower() in MEDIA), key=natkey)
     return [(x, x.name, subs[0] if len(files) == 1 and subs else None) for x in files]
+
+
+def ocr_frames(d):
+    """Text from screen frames (rus+eng) -> screen_text.txt; used for lessons without speech."""
+    from concurrent.futures import ThreadPoolExecutor
+    files = sorted((d / "frames").glob("*.jpg"))
+
+    def one(f):
+        r = subprocess.run(["tesseract", str(f), "stdout", "-l", "rus+eng", "--psm", "6"], capture_output=True, text=True)
+        return f, re.sub(r"\n{2,}", "\n", r.stdout).strip()
+
+    with ThreadPoolExecutor(4) as ex:
+        res = list(ex.map(one, files))
+    last, out = "", []
+    for f, t in res:
+        key = re.sub(r"\W+", "", t.lower())
+        if len(key) < 15 or key == last:
+            continue
+        last = key
+        m = re.match(r"(\d+)m(\d+)s", f.name)
+        out.append(f"[{int(m[1])}:{int(m[2]):02d}]\n{t}\n" if m else t)
+    if out:
+        (d / "screen_text.txt").write_text("\n".join(out), encoding="utf-8")
+    log("ocr frames with text:", len(out))
+    return len(out)
