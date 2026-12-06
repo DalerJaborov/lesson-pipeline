@@ -1,42 +1,60 @@
 name: lesson
+run-name: lessons ${{ github.run_number }}
 on:
   workflow_dispatch:
     inputs:
       url:
-        description: "Link(s) to the lesson, one per line (YouTube, Yandex.Disk, Google Drive, direct link...)"
+        description: "Links, one per line (Mail.ru, Yandex.Disk, Google Drive, direct, YouTube/Vimeo...)"
         required: true
       model:
         description: "turbo | small | medium | large"
         default: "turbo"
       lang:
-        description: "auto | ru | tg | en ..."
+        description: "auto | ru | en | tg ..."
         default: "auto"
       frames:
         description: "Extract screen frames at scene changes (true/false)"
         default: "true"
 jobs:
-  run:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        env:
+          URLS: ${{ inputs.url }}
+        run: |
+          echo "matrix=$(printf '%s' "$URLS" | tr -d '\r' | jq -R -s -c 'split("\n")|map(select(length>0))|to_entries|map({i:.key,url:.value})')" >> "$GITHUB_OUTPUT"
+  lesson:
+    needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        item: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    name: link ${{ matrix.item.i }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install
+      - name: Install tools
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg 7zip
           pip install -q -U yt-dlp faster-whisper gdown numpy
-      - name: Process
+      - name: Download and transcribe
         env:
-          LESSON_URLS: ${{ inputs.url }}
+          LESSON_URL: ${{ matrix.item.url }}
+          LESSON_IDX: ${{ matrix.item.i }}
           LESSON_MODEL: ${{ inputs.model }}
           LESSON_LANG: ${{ inputs.lang }}
           LESSON_FRAMES: ${{ inputs.frames }}
         run: |
           mkdir -p out
           python -u pipeline.py 2>&1 | tee out/log.txt
-      - name: Encrypt
+      - name: Pack (encrypted)
         if: always()
         env:
           LESSON_PASS: ${{ secrets.LESSON_PASS }}
@@ -46,7 +64,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: result
+          name: result-${{ matrix.item.i }}
           path: result.enc
           retention-days: 1
-

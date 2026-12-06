@@ -1,23 +1,42 @@
 #!/usr/bin/env python3
-"""Link(s) -> transcript.txt (+ screen frames). Runs on a GitHub runner; nothing is kept except ./out."""
-import json, os, re, shutil, subprocess, sys, urllib.parse, urllib.request
+"""One link -> clean lesson texts (+ screen frames). Runs on a GitHub runner, keeps nothing but ./out.
+
+Env: LESSON_URL, LESSON_IDX, LESSON_MODEL (turbo|small|medium|large), LESSON_LANG (auto|ru|en|tg...), LESSON_FRAMES (true|false)
+Output: out/<course>/<NN-lesson>/{transcript.txt, frames/}, out/<course>/_course.md, out/<course>/_extras/ (docs, links, other files)
+Each file is processed one by one (download -> text -> frames -> delete) so the 14 GB runner disk is never a problem.
+"""
+import json, os, random, re, shutil, subprocess, sys, time, urllib.parse, urllib.request
 from pathlib import Path
 
 OUT, WORK = Path("out"), Path("work")
-MEDIA = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4a", ".mp3", ".wav", ".flac", ".ogg", ".m4v"}
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+MEDIA = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".m4a", ".mp3", ".wav", ".flac", ".ogg", ".opus", ".aac"}
 VIDEO = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"}
+ARCH = {".zip", ".rar", ".7z"}
+DOCS = {".docx", ".txt", ".md", ".pdf", ".csv", ".pptx", ".xlsx", ".png", ".jpg", ".jpeg"}
 MODELS = {"turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo", "large": "Systran/faster-whisper-large-v3",
           "medium": "Systran/faster-whisper-medium", "small": "Systran/faster-whisper-small"}
+LANGS = ["ru", "en", "tg", "uz", "fa", "tr", "ar"]
 FRAMES = os.environ.get("LESSON_FRAMES", "true").lower() == "true"
+MAX_FRAMES = 250
+SKIP_WORDS = {"password", "пароль", "пароля", "архив", "архиву", "для", "архива", "парол", "pass"}
+
+
+def log(*a):
+    print(*a, flush=True)
 
 
 def run(cmd, **kw):
-    print("$", " ".join(str(c) for c in cmd)[:200], flush=True)
+    log("$", " ".join(str(c) for c in cmd)[:180])
     return subprocess.run(cmd, **kw)
 
 
 def safe(s):
-    return re.sub(r'[\\/:*?"<>|\s]+', "_", s).strip("_")[:90] or "lesson"
+    return re.sub(r'[\\/:*?"<>|\s]+', "_", str(s)).strip("_.")[:80] or "x"
+
+
+def natkey(s):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", str(s))]
 
 
 def mmss(t):
@@ -27,124 +46,173 @@ def mmss(t):
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
-def fetch_yandex(url, dest):
-    api = "https://cloud-api.yandex.net/v1/disk/public/resources?limit=500&public_key=" + urllib.parse.quote(url, safe="")
-    d = json.load(urllib.request.urlopen(api))
-    items = [d] if d.get("type") == "file" else d.get("_embedded", {}).get("items", [])
-    got = []
-    for it in items:
-        if it.get("type") == "file" and Path(it["name"]).suffix.lower() in MEDIA:
-            p = dest / safe(it["name"])
-            run(["curl", "-L", "-sS", "--fail", "-o", str(p), it["file"]], check=True)
-            got.append(p)
-    return got
+def pause(a=2.0, b=6.0):
+    time.sleep(random.uniform(a, b))
 
 
-ARCH = {".zip", ".rar", ".7z"}
+# ---------------------------------------------------------------- polite downloading (anti-block)
+def get_text(url, tries=6):
+    for n in range(tries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            return urllib.request.urlopen(req, timeout=60).read().decode("utf-8", "replace")
+        except Exception as e:
+            wait = min(300, 20 * 2 ** n) + random.uniform(0, 10)
+            log(f"page request failed ({e!r}); retry in {wait:.0f}s")
+            time.sleep(wait)
+    raise RuntimeError("cannot fetch page " + url)
 
 
-def fetch_mailru(url, dest):
-    """Public cloud.mail.ru link (file or folder) -> downloaded files in dest."""
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    page = urllib.request.urlopen(req, timeout=60).read().decode("utf-8", "replace")
+def download(url, path, tries=6):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for n in range(tries):
+        r = subprocess.run(["curl", "-L", "-sS", "-A", UA, "-o", str(path), "-w", "%{http_code}", url],
+                           capture_output=True, text=True)
+        code = r.stdout.strip()
+        if code == "200" and path.exists() and path.stat().st_size > 0:
+            return True
+        path.unlink(missing_ok=True)
+        wait = min(300, 30 * 2 ** n) + random.uniform(0, 15)
+        log(f"download http={code or r.stderr.strip()[:80]}; retry in {wait:.0f}s")
+        time.sleep(wait)
+    return False
+
+
+# ---------------------------------------------------------------- sources: each returns (course_name, [(relpath, kind, ref)])
+def mailru_list(weblink, rel=Path(), depth=0):
+    url = "https://cloud.mail.ru/public/" + urllib.parse.quote(weblink, safe="/")
+    page = get_text(url)
     base = re.search(r'"weblink_get":\{"count":"\d+","url":"([^"]+)"', page)[1]
-    i = page.find('"list":[{"name"', page.find('"kind":"folder","type":"folder","public"'))
-    items = [(m[1], m[2]) for m in re.finditer(r'\{"name":"([^"]+)","weblink":"([^"]+)","size":\d+', page[i:i + 20000])] if i >= 0 else []
-    if not items:  # single public file
-        m = re.search(r'"weblink":"([^"]+)"', page)
-        if m: items = [(m[1].rsplit("/", 1)[-1], m[1])]
-    got = []
-    for name, wl in items:
-        p = dest / safe(json.loads('"' + name + '"'))
-        run(["curl", "-L", "-sS", "--fail", "-A", "Mozilla/5.0", "-o", str(p), base + "/" + urllib.parse.quote(json.loads('"' + wl + '"'))], check=True)
-        got.append(p)
-    return got
+    k = page.find('"kind":"folder","type":"folder","public"')
+    name, items = None, []
+    if k >= 0:
+        m = re.search(r'"public":\{"type":"folder","name":"((?:[^"\\]|\\.)*)"', page[k:k + 600])
+        name = json.loads('"' + m[1] + '"') if m else None
+        i = page.find('"list":[', k)
+        lst, _ = json.JSONDecoder().raw_decode(page[i + 7:])
+        for it in lst:
+            if it.get("kind") == "folder" and depth < 6:
+                pause(1, 3)
+                items += mailru_list(it["weblink"], rel / safe(it["name"]), depth + 1)[1]
+            elif it.get("kind") != "folder":
+                items.append((rel / it["name"].replace("/", "_"), "url", base + "/" + urllib.parse.quote(it["weblink"])))
+    else:  # one public file
+        items = [(Path(weblink.rsplit("/", 1)[-1]), "url", base + "/" + urllib.parse.quote(weblink))]
+    return name, items
 
 
-def doc_text(p):
-    """Words from a small text/docx/pdf-less file, used as password candidates."""
+def yandex_list(key, path=None, rel=Path(), depth=0):
+    api = "https://cloud-api.yandex.net/v1/disk/public/resources?limit=1000&public_key=" + urllib.parse.quote(key, safe="")
+    if path:
+        api += "&path=" + urllib.parse.quote(path, safe="")
+    d = json.loads(get_text(api))
+    if d.get("type") == "file":
+        return d.get("name"), [(Path(d["name"]), "url", d["file"])]
+    items = []
+    for it in d.get("_embedded", {}).get("items", []):
+        if it["type"] == "dir" and depth < 6:
+            items += yandex_list(key, it["path"], rel / safe(it["name"]), depth + 1)[1]
+        elif it["type"] == "file":
+            items.append((rel / it["name"].replace("/", "_"), "url", it["file"]))
+    return d.get("name"), items
+
+
+def resolve(url):
+    if "cloud.mail.ru" in url:
+        w = urllib.parse.unquote(url.split("/public/", 1)[1].split("?")[0].rstrip("/"))
+        return mailru_list(w)
+    if re.search(r"(disk\.yandex\.\w+|yadi\.sk)", url):
+        return yandex_list(url)
+    if "drive.google.com" in url or "docs.google.com" in url:
+        return None, [(Path("gdrive"), "gdown", url)]
+    return None, [(Path("video"), "ytdlp", url)]
+
+
+# ---------------------------------------------------------------- helpers: media check, archives, passwords
+def is_media(p):
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(p)],
+                       capture_output=True, text=True)
+    return r.returncode == 0 and r.stdout.strip() not in ("", "N/A")
+
+
+def doc_words(p):
     try:
+        t = ""
         if p.suffix.lower() == ".docx":
             import zipfile
-            x = zipfile.ZipFile(p).read("word/document.xml").decode("utf-8", "ignore")
-            return re.sub(r"<[^>]+>", " ", x)
-        if p.suffix.lower() in {".txt", ".md", ".csv"}:
-            return p.read_text(encoding="utf-8", errors="ignore")
+            t = re.sub(r"<[^>]+>", " ", zipfile.ZipFile(p).read("word/document.xml").decode("utf-8", "ignore"))
+        elif p.suffix.lower() in {".txt", ".md", ".csv"}:
+            t = p.read_text(encoding="utf-8", errors="ignore")
+        return [w for w in re.split(r"[\s:;,\"'«»()=]+", t) if len(w) >= 3 and w.lower() not in SKIP_WORDS]
     except Exception:
-        pass
-    return ""
+        return []
 
 
-def expand_archives(files, dest):
-    """Unpack archives; passwords are tried from words found in docs next to them (owner's own files)."""
-    cands = []
-    for f in files:
-        for w in re.split(r"[\s:;,\"'«»()]+", doc_text(f)):
-            if len(w) >= 3 and w.lower() not in {"password", "пароль", "пароля", "архив", "архиву", "для"} and w not in cands:
-                cands.append(w)
-    cands = cands[:60]
+def unpack(arc, dest, passwords):
     sz = shutil.which("7zz") or shutil.which("7z")
-    out = list(files)
-    for f in files:
-        if f.suffix.lower() not in ARCH or not sz:
+    if not sz:
+        return False
+    ex = dest / ("x_" + safe(arc.stem))
+    if run([sz, "x", "-y", "-p", f"-o{ex}", str(arc)], stdin=subprocess.DEVNULL, capture_output=True).returncode == 0:
+        return ex
+    for pw in passwords[:80]:
+        shutil.rmtree(ex, ignore_errors=True)
+        if run([sz, "x", "-y", f"-p{pw}", f"-o{ex}", str(arc)], capture_output=True).returncode == 0:
+            log("archive opened with a password found in a neighbouring document:", arc.name)
+            return ex
+    shutil.rmtree(ex, ignore_errors=True)
+    return False
+
+
+# ---------------------------------------------------------------- text cleaning (no filler, links go to a separate file)
+BAD = re.compile(r"(продолжение следует|субтитры\s+(сделал|делал|создавал|подготовил|предоставил)|редактор субтитров|корректор|"
+                 r"спасибо за просмотр|подписывайтесь|ставьте лайк|thanks for watching|thank you for watching|subtitles? by|"
+                 r"amara\.org|transcribed by|dimatorzok|подписывайтесь на канал|до новых встреч)", re.I)
+URL = re.compile(r"(https?://\S+|www\.\S+)", re.I)
+
+
+def clean(segs, links, tag):
+    out, last = [], None
+    for t, x in segs:
+        for u in URL.findall(x):
+            links.append(f"{tag}\t[{mmss(t)}]\t{u}")
+        x = URL.sub("", x).strip()
+        if not x or (len(x) < 90 and BAD.search(x)):
             continue
-        ex = dest / ("x_" + f.stem)
-        ok = run([sz, "x", "-y", "-p", f"-o{ex}", str(f)], stdin=subprocess.DEVNULL, capture_output=True).returncode == 0
-        for pw in ([] if ok else cands):
-            ex.mkdir(exist_ok=True)
-            if run([sz, "x", "-y", f"-p{pw}", f"-o{ex}", str(f)], capture_output=True).returncode == 0:
-                ok = True; print("archive opened with a password from a neighbouring document:", f.name); break
-        print("archive", f.name, "->", "unpacked" if ok else "NOT unpacked")
-        if ok:
-            out += [p for p in ex.rglob("*") if p.is_file()]
+        key = re.sub(r"\W+", "", x.lower())
+        if key == last:
+            continue
+        last = key
+        out.append((t, x))
     return out
 
 
-def fetch(url, dest):
-    """-> list of local media files (or [] with subs handled elsewhere)."""
-    dest.mkdir(parents=True, exist_ok=True)
-    if "cloud.mail.ru" in url:
-        got = fetch_mailru(url, dest)
-        return [p for p in expand_archives(got, dest) if p.suffix.lower() in MEDIA]
-    if re.search(r"(disk\.yandex\.\w+|yadi\.sk)", url):
-        return fetch_yandex(url, dest)
-    if "drive.google.com" in url or "docs.google.com" in url:
-        if "/folders/" in url:
-            run(["gdown", "--folder", url, "-O", str(dest)])
-        else:
-            run(["gdown", "--fuzzy", url, "-O", str(dest) + "/"])
-        return sorted(p for p in dest.rglob("*") if p.suffix.lower() in MEDIA)
-    # yt-dlp (YouTube, Vimeo, Kinescope, ... and many direct links)
-    outtpl = str(dest / "%(playlist_index|)s%(playlist_index& - |)s%(title).80s.%(ext)s")
-    fmt = "bv*[height<=720]+ba/b[height<=720]/b" if FRAMES else "ba/b"
-    r = run(["yt-dlp", "--yes-playlist", "-f", fmt, "--restrict-filenames", "-o", outtpl, url])
-    files = sorted(p for p in dest.rglob("*") if p.suffix.lower() in MEDIA)
-    if not files:  # last resort: plain file download
-        name = safe(Path(urllib.parse.urlparse(url).path).name or "file") 
-        p = dest / (name if Path(name).suffix else name + ".mp4")
-        if run(["curl", "-L", "-sS", "--fail", "-o", str(p), url]).returncode == 0 and p.stat().st_size > 10000:
-            files = [p]
-    return files
+def write_transcript(d, name, lang, dur, segs):
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / "transcript.txt", "w", encoding="utf-8") as f:
+        f.write(f"# {name} ({lang}, {mmss(dur)})\n")
+        if not segs:
+            f.write("\n(no speech detected - see frames)\n")
+        mark = -60
+        for t, text in segs:
+            if t - mark >= 60:
+                f.write(f"\n[{mmss(t)}]\n")
+                mark = t
+            f.write(text + " ")
+        f.write("\n")
 
 
-def subs_first(url, dest):
-    """Ready subtitles (yt-dlp) -> list of (name, text) or []."""
-    run(["yt-dlp", "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", "ru.*,ru,tg,en.*,en",
-         "--sub-format", "vtt", "--restrict-filenames", "-o", str(dest / "%(title).80s"), url])
-    res = []
-    for v in sorted(dest.glob("*.vtt")):
-        lines, last = [], ""
-        t = 0
-        for ln in v.read_text(encoding="utf-8", errors="ignore").splitlines():
-            m = re.match(r"(\d+):(\d+):(\d+)\.\d+ -->", ln)
-            if m:
-                t = int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3]); continue
-            ln = re.sub(r"<[^>]+>", "", ln).strip()
-            if ln and not ln.startswith(("WEBVTT", "Kind:", "Language:", "NOTE")) and ln != last:
-                lines.append((t, ln)); last = ln
-        if lines:
-            res.append((v.stem, lines))
-    return res
+# ---------------------------------------------------------------- transcription
+_model = {"m": None}
+
+
+def get_model():
+    if _model["m"] is None:
+        from faster_whisper import WhisperModel
+        mid = MODELS.get(os.environ.get("LESSON_MODEL", "turbo"), os.environ.get("LESSON_MODEL"))
+        log("loading model", mid)
+        _model["m"] = WhisperModel(mid, device="cpu", compute_type="int8", cpu_threads=os.cpu_count())
+    return _model["m"]
 
 
 def audio_np(path):
@@ -154,95 +222,195 @@ def audio_np(path):
     return np.frombuffer(raw, dtype=np.float32)
 
 
-LANGS = ["ru", "tg", "en", "uz", "fa", "tr", "ar"]
-
-
 def pick_lang(model, audio):
     forced = os.environ.get("LESSON_LANG", "auto").strip().lower()
-    if forced and forced != "auto":
-        return forced
+    if forced not in ("", "auto"):
+        return forced, False
     try:
         _, _, probs = model.detect_language(audio, language_detection_segments=5)
-        best = max((p for p in probs if p[0] in LANGS), key=lambda p: p[1])
-        print("language guess:", best, flush=True)
-        return best[0]
+        top = sorted((p for p in probs if p[0] in LANGS), key=lambda p: -p[1])
+        log("language guess:", [(a, round(b, 2)) for a, b in top[:3]])
+        if len(top) > 1 and top[1][1] >= 0.2 and {top[0][0], top[1][0]} == {"ru", "en"}:
+            return None, True  # mixed Russian/English lesson: detect per chunk
+        return top[0][0], False
     except Exception as e:
-        print("language detect failed, using ru:", repr(e), flush=True)
-        return "ru"
+        log("language detection failed, using ru:", repr(e))
+        return "ru", False
 
 
-def write_transcript(d, name, segs):
-    """segs: list of (start_sec, text). Timestamp every ~minute."""
-    d.mkdir(parents=True, exist_ok=True)
-    with open(d / "transcript.txt", "w", encoding="utf-8") as f:
-        f.write(f"# {name}\n\n")
-        mark = -60
-        for t, text in segs:
-            if t - mark >= 60:
-                f.write(f"\n[{mmss(t)}]\n"); mark = t
-            f.write(text + " ")
-        f.write("\n")
+def transcribe(path):
+    model = get_model()
+    au = audio_np(path)
+    lang, mixed = pick_lang(model, au)
+    kw = {"multilingual": True} if mixed else {}
+    sg, info = model.transcribe(au, language=lang, vad_filter=True, beam_size=2, condition_on_previous_text=False, **kw)
+    segs = []
+    for s in sg:
+        segs.append((s.start, s.text.strip()))
+        if len(segs) % 100 == 0:
+            log(f"  {mmss(s.end)} / {mmss(info.duration)}")
+    return segs, ("ru+en" if mixed else info.language), info.duration
 
 
 def frames(video, d):
-    fd = d / "frames"; fd.mkdir(parents=True, exist_ok=True)
+    fd = d / "frames"
+    fd.mkdir(parents=True, exist_ok=True)
     r = subprocess.run(["ffmpeg", "-nostdin", "-i", str(video), "-vf",
-                        "select='gt(scene,0.3)+isnan(prev_selected_t)',scale=1280:-2,showinfo", "-vsync", "vfr", "-q:v", "4",
+                        "select='gt(scene,0.3)+isnan(prev_selected_t)',scale=1280:-2,showinfo", "-fps_mode", "vfr", "-q:v", "4",
                         str(fd / "f%05d.jpg")], capture_output=True, text=True)
     times = [float(x) for x in re.findall(r"pts_time:([\d.]+)", r.stderr)]
-    files = sorted(fd.glob("f*.jpg"))
-    for i, f in enumerate(files):
+    for i, f in enumerate(sorted(fd.glob("f*.jpg"))):
         t = times[i] if i < len(times) else 0
         f.rename(fd / f"{int(t // 60):03d}m{int(t % 60):02d}s_{i:04d}.jpg")
     files = sorted(fd.glob("*.jpg"))
-    if len(files) > 250:  # keep evenly spaced subset
-        keep = set(files[:: len(files) // 250 + 1])
+    if len(files) > MAX_FRAMES:
+        keep = set(files[:: len(files) // MAX_FRAMES + 1])
         for f in files:
-            if f not in keep: f.unlink()
-    print("frames:", len(list(fd.glob('*.jpg'))))
+            if f not in keep:
+                f.unlink()
+    n = len(list(fd.glob("*.jpg")))
+    log("frames:", n)
+    return n
+
+
+# ---------------------------------------------------------------- one file
+class Course:
+    def __init__(self, name):
+        self.dir = OUT / safe(name)
+        self.extras = self.dir / "_extras"
+        self.rows, self.links, self.other, self.passwords, self.n = [], [], [], [], 0
+
+    def extra_doc(self, p, rel):
+        if p.stat().st_size <= 20_000_000:
+            dst = self.extras / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, dst)
+        self.passwords += doc_words(p)
+
+    def lesson(self, p, label, subs=None):
+        self.n += 1
+        name = safe(Path(label).stem)
+        d = self.dir / f"{self.n:02d}-{name}"
+        t0 = time.time()
+        if subs:
+            segs, lang, dur = subs, "subs", subs[-1][0]
+            log("using ready subtitles:", name)
+        else:
+            segs, lang, dur = transcribe(p)
+        segs = clean(segs, self.links, f"{self.n:02d}-{name}")
+        write_transcript(d, name, lang, dur, segs)
+        nf = frames(p, d) if FRAMES and p.suffix.lower() in VIDEO else 0
+        words = sum(len(x.split()) for _, x in segs)
+        self.rows.append((f"{self.n:02d}-{name}", mmss(dur), lang, words, nf, int(time.time() - t0)))
+        log(f"done {name}: {mmss(dur)} audio, {words} words, {nf} frames, {int(time.time() - t0)}s")
+
+    def handle(self, p, rel, tmp, depth=0):
+        suf = p.suffix.lower()
+        if suf in ARCH and depth < 3:
+            ex = unpack(p, tmp, self.passwords)
+            log("archive", p.name, "->", "unpacked" if ex else "NOT unpacked")
+            if not ex:
+                self.other.append(f"{rel}  (archive not opened)")
+                return
+            files = sorted((x for x in ex.rglob("*") if x.is_file()), key=lambda x: natkey(x.relative_to(ex)))
+            skipped = []
+            for x in files:
+                if x.suffix.lower() in MEDIA or x.suffix.lower() in ARCH or x.suffix.lower() in DOCS:
+                    self.handle(x, Path(rel).with_suffix("") / x.relative_to(ex), tmp, depth + 1)
+                else:
+                    skipped.append(str(x.relative_to(ex)))
+            if skipped:
+                self.other.append(f"{rel}: {len(skipped)} other files (code/data), e.g. " + ", ".join(skipped[:5]))
+        elif suf in MEDIA:
+            if is_media(p):
+                self.lesson(p, rel.name if isinstance(rel, Path) else rel)
+            else:
+                self.other.append(f"{rel}  (not a playable media file)")
+        elif suf in DOCS:
+            self.extra_doc(p, rel)
+        else:
+            self.other.append(str(rel))
+        if p.exists():
+            p.unlink(missing_ok=True)
+
+    def finish(self):
+        self.extras.mkdir(parents=True, exist_ok=True)
+        if self.links:
+            (self.extras / "links.txt").write_text("\n".join(self.links) + "\n", encoding="utf-8")
+        if self.other:
+            (self.extras / "other_files.txt").write_text("\n".join(self.other) + "\n", encoding="utf-8")
+        if not any(self.extras.iterdir()):
+            self.extras.rmdir()
+        with open(self.dir / "_course.md", "w", encoding="utf-8") as f:
+            f.write(f"# {self.dir.name}\n\n| lesson | length | lang | words | frames | sec |\n|---|---|---|---|---|---|\n")
+            for r in self.rows:
+                f.write("| " + " | ".join(str(x) for x in r) + " |\n")
+
+
+def fetch_item(kind, ref, rel, tmp):
+    """-> list of (local path, label, subs or None)"""
+    tmp.mkdir(parents=True, exist_ok=True)
+    if kind == "url":
+        p = tmp / (safe(rel.stem) + rel.suffix.lower())
+        return [(p, rel, None)] if download(ref, p) else []
+    if kind == "gdown":
+        run(["gdown", "--folder", ref, "-O", str(tmp)] if "/folders/" in ref else ["gdown", "--fuzzy", ref, "-O", str(tmp) + "/"])
+        return [(x, x.relative_to(tmp), None) for x in sorted(tmp.rglob("*"), key=natkey) if x.is_file()]
+    # yt-dlp: ready subtitles first, then media
+    sd = tmp / "subs"
+    sd.mkdir(exist_ok=True)
+    run(["yt-dlp", "--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", "ru.*,ru,en.*,en,tg",
+         "--sub-format", "vtt", "--restrict-filenames", "-o", str(sd / "%(title).80s"), ref])
+    subs = []
+    for v in sorted(sd.glob("*.vtt")):
+        t, last, lines = 0, "", []
+        for ln in v.read_text(encoding="utf-8", errors="ignore").splitlines():
+            m = re.match(r"(\d+):(\d+):(\d+)\.\d+ -->", ln)
+            if m:
+                t = int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3])
+                continue
+            ln = re.sub(r"<[^>]+>", "", ln).strip()
+            if ln and not ln.startswith(("WEBVTT", "Kind:", "Language:", "NOTE")) and ln != last:
+                lines.append((t, ln))
+                last = ln
+        if lines:
+            subs.append(lines)
+    md = tmp / "media"
+    fmt = "bv*[height<=720]+ba/b[height<=720]/b" if FRAMES else "ba/b"
+    run(["yt-dlp", "--yes-playlist", "-f", fmt, "--restrict-filenames", "-o",
+         str(md / "%(playlist_index|)s%(playlist_index& - |)s%(title).80s.%(ext)s"), ref])
+    files = sorted((x for x in md.rglob("*") if x.suffix.lower() in MEDIA), key=natkey)
+    return [(x, x.name, subs[0] if len(files) == 1 and subs else None) for x in files]
 
 
 def main():
-    urls = [u.strip() for u in os.environ["LESSON_URLS"].splitlines() if u.strip()]
-    model_id = MODELS.get(os.environ.get("LESSON_MODEL", "turbo"), os.environ.get("LESSON_MODEL"))
+    url = os.environ["LESSON_URL"].strip()
+    idx = int(os.environ.get("LESSON_IDX", "0"))
     OUT.mkdir(exist_ok=True)
-    model = None
-    for ui, url in enumerate(urls, 1):
-        w = WORK / f"u{ui}"
+    log("link", idx + 1, "->", re.sub(r"\?.*", "", url)[:80])
+    name, items = resolve(url)
+    course = Course(name or f"course-{idx + 1}")
+    # documents first (they may hold archive passwords), then the rest in natural order
+    items.sort(key=lambda it: (Path(it[0]).suffix.lower() not in DOCS, natkey(it[0])))
+    log(f"{len(items)} item(s) in '{course.dir.name}'")
+    for n, (rel, kind, ref) in enumerate(items, 1):
+        tmp = WORK / f"i{n}"
         try:
-            files = fetch(url, w / "media")
-            # 1) subtitles ready? (only for yt-dlp-supported sites, no heavy work)
-            sub_dir = w / "subs"; sub_dir.mkdir(parents=True, exist_ok=True)
-            subs = [] if re.search(r"(yandex|yadi\.sk|drive\.google|mail\.ru)", url) else subs_first(url, sub_dir)
-            if not files:
-                print("NO MEDIA for", url, file=sys.stderr); continue
-            for fi, f in enumerate(files, 1):
-              try:
-                name = safe(f.stem)
-                d = OUT / f"{ui:02d}-{fi:02d}-{name}"
-                if subs and len(files) == 1:
-                    write_transcript(d, name, subs[0][1]); print("used ready subtitles:", name)
+            log(f"[{n}/{len(items)}] {rel}")
+            for p, label, subs in fetch_item(kind, ref, Path(rel), tmp):
+                if subs is not None:
+                    course.lesson(p, str(label), subs)
+                    p.unlink(missing_ok=True)
                 else:
-                    if model is None:
-                        from faster_whisper import WhisperModel
-                        model = WhisperModel(model_id, device="cpu", compute_type="int8", cpu_threads=os.cpu_count())
-                    au = audio_np(f)
-                    sg, info = model.transcribe(au, language=pick_lang(model, au), vad_filter=True, beam_size=1, condition_on_previous_text=False)
-                    segs = []
-                    for s in sg:
-                        segs.append((s.start, s.text.strip()))
-                        if len(segs) % 100 == 0: print(f"  {name}: {mmss(s.end)} / {mmss(info.duration)}", flush=True)
-                    write_transcript(d, name, segs)
-                    (d / "info.txt").write_text(f"lang={info.language} duration={mmss(info.duration)} model={model_id}\n")
-                if FRAMES and f.suffix.lower() in VIDEO:
-                    frames(f, d)
-                f.unlink(missing_ok=True)  # no traces
-              except Exception as e:
-                print("FAILED file", f.name, repr(e), file=sys.stderr)
+                    course.handle(p, Path(label), tmp)
         except Exception as e:
-            print("FAILED", url, repr(e), file=sys.stderr)
+            log("FAILED", rel, repr(e))
+            course.other.append(f"{rel}  (error: {e!r})"[:300])
         finally:
-            shutil.rmtree(w, ignore_errors=True)
+            shutil.rmtree(tmp, ignore_errors=True)
+        if kind == "url":
+            pause(2, 6)  # be polite to the cloud
+    course.finish()
 
 
 if __name__ == "__main__":
