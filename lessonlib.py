@@ -16,7 +16,7 @@ ARCH = {".zip", ".rar", ".7z"}
 DOCS = {".docx", ".txt", ".md", ".pdf", ".csv", ".pptx", ".xlsx", ".png", ".jpg", ".jpeg"}
 MODELS = {"turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo", "large": "Systran/faster-whisper-large-v3",
           "medium": "Systran/faster-whisper-medium", "small": "Systran/faster-whisper-small"}
-LANGS = ["ru", "en", "tg", "uz", "fa", "tr", "ar"]
+LANGS = ["ru", "en", "tg", "uz", "fa", "tr", "ar", "ur", "ps"]
 FRAMES = os.environ.get("LESSON_FRAMES", "true").lower() == "true"
 MAX_FRAMES = 250
 SKIP_WORDS = {"password", "пароль", "пароля", "архив", "архиву", "для", "архива", "парол", "pass"}
@@ -143,6 +143,8 @@ def resolve(url):
         return mailru_list(w)
     if re.search(r"(disk\.yandex\.\w+|yadi\.sk)", url):
         return yandex_list(url)
+    if url.startswith("lessonaudio:"):  # audio the owner's PC downloaded itself (YouTube is blocked on GitHub): encrypted bundle in a release asset
+        return "yt", [(Path("bundle"), "encbundle", url[len("lessonaudio:"):])]
     if "drive.google.com" in url or "docs.google.com" in url:
         return None, [(Path("gdrive"), "gdown", url)]
     return None, [(Path("video"), "ytdlp", url)]
@@ -242,17 +244,32 @@ def audio_np(path):
     return np.frombuffer(raw, dtype=np.float32)
 
 
+TAJIKISH = {"ar", "fa", "ur", "ps", "tg"}  # Whisper hears Tajik as Arabic/Persian/Urdu/Pashto -> treat as Tajik (output in Cyrillic)
+
+
+def choose_lang(probs, mixed_ok=True):
+    """probs: [(lang, prob)] from Whisper language detection -> (language or None, mixed ru/en).
+    Arabic/Persian/Urdu/Pashto/Tajik as the top guess (or a strong 2nd guess behind a non-ru/en language) = Tajik ('tg')."""
+    top = sorted((p for p in probs if p[0] in LANGS), key=lambda p: -p[1])
+    if not top:
+        return "ru", False
+    if top[0][0] in TAJIKISH:
+        return "tg", False
+    if len(top) > 1 and top[0][0] not in ("ru", "en") and top[1][0] in TAJIKISH and top[1][1] >= 0.15:
+        return "tg", False
+    if mixed_ok and len(top) > 1 and top[1][1] >= 0.2 and {top[0][0], top[1][0]} == {"ru", "en"}:
+        return None, True  # mixed Russian/English lesson: detect per chunk
+    return top[0][0], False
+
+
 def pick_lang(model, audio, mixed_ok=True):
     forced = os.environ.get("LESSON_LANG", "auto").strip().lower()
     if forced not in ("", "auto"):
-        return forced, False
+        return forced, False  # a language chosen by hand always wins
     try:
         _, _, probs = model.detect_language(audio, language_detection_segments=5)
-        top = sorted((p for p in probs if p[0] in LANGS), key=lambda p: -p[1])
-        log("language guess:", [(a, round(b, 2)) for a, b in top[:3]])
-        if mixed_ok and len(top) > 1 and top[1][1] >= 0.2 and {top[0][0], top[1][0]} == {"ru", "en"}:
-            return None, True  # mixed Russian/English lesson: detect per chunk
-        return top[0][0], False
+        log("language guess:", [(a, round(b, 2)) for a, b in sorted((p for p in probs if p[0] in LANGS), key=lambda p: -p[1])[:3]])
+        return choose_lang(probs, mixed_ok)
     except Exception as e:
         log("language detection failed, using ru:", repr(e))
         return "ru", False
@@ -374,6 +391,21 @@ def fetch_item(kind, ref, rel, tmp):
     if kind == "url":
         p = tmp / (safe(rel.stem) + rel.suffix.lower())
         return [(p, rel, None)] if download(ref, p) else []
+    if kind == "encbundle":
+        import tarfile
+        enc = tmp / "bundle.enc"
+        if not download(ref, enc):
+            return []
+        tar = tmp / "bundle.tar"
+        r = subprocess.run(["openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-pass", "env:LESSON_PASS", "-in", str(enc), "-out", str(tar)])
+        enc.unlink(missing_ok=True)
+        if r.returncode != 0:
+            raise RuntimeError("bundle did not decrypt")
+        fd = tmp / "files"
+        with tarfile.open(tar) as t:
+            t.extractall(fd, filter="data")
+        tar.unlink(missing_ok=True)
+        return [(x, Path(x.name), None) for x in sorted((x for x in fd.iterdir() if x.is_file()), key=natkey)]
     if kind == "gdown":
         run(["gdown", "--folder", ref, "-O", str(tmp)] if "/folders/" in ref else ["gdown", "--fuzzy", ref, "-O", str(tmp) + "/"])
         return [(x, x.relative_to(tmp), None) for x in sorted(tmp.rglob("*"), key=natkey) if x.is_file()]

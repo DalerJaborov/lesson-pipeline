@@ -49,6 +49,10 @@ def split_audio(p, lid):
 
 class PCourse(L.Course):
     def lesson(self, p, label, subs=None):
+        m = re.match(r"^(\d{1,3})~(?:[\w-]{11}~)?", Path(label).name)  # audio sent by the window ("NN~videoid~title.ogg"): keep ITS number
+        if m:
+            self.n = int(m[1]) - 1
+            label = str(Path(label).parent / Path(label).name[m.end():])
         self.n += 1
         key = getattr(self, "cur_key", None) or str(label)
         if L.hkey(key) in SKIP["lessons"]:  # finished earlier: no download of audio, no cutting, no frames; keeps its number
@@ -134,13 +138,13 @@ def main():
             L.pause(2, 6)
     meta["other"], meta["links"] = course.other, course.links
     # balance chunks across runners
-    flat = [(l["lid"], i, c["f"], c["s"], c["d"]) for l in meta["lessons"] for i, c in enumerate(l["chunks"])]
+    flat = [(l["lid"], i, c["f"], c["s"], c["d"], l["dur"]) for l in meta["lessons"] for i, c in enumerate(l["chunks"])]
     total = sum(x[4] for x in flat)
     k = max(1, min(MAXK, math.ceil(total / TARGET)))
     loads, shards = [0.0] * k, [[] for _ in range(k)]
-    for lid, i, f, s, d in sorted(flat, key=lambda x: -x[4]):
+    for lid, i, f, s, d, ldur in sorted(flat, key=lambda x: -x[4]):
         j = loads.index(min(loads))
-        shards[j].append([lid, i, f, s])
+        shards[j].append([lid, i, f, s, round(ldur, 1)])  # 5th field: lesson length, shard.py does short lessons first
         loads[j] += d
     (AUDIO / "shards.json").write_text(json.dumps({"shards": shards}), encoding="utf-8")
     Path("meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
