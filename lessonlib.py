@@ -18,7 +18,7 @@ MODELS = {"turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo", "large": "Sys
           "medium": "Systran/faster-whisper-medium", "small": "Systran/faster-whisper-small"}
 LANGS = ["ru", "en", "tg", "uz", "fa", "tr", "ar", "ur", "ps"]
 FRAMES = os.environ.get("LESSON_FRAMES", "true").lower() == "true"
-MAX_FRAMES = 250
+MAX_FRAMES = 400
 SKIP_WORDS = {"password", "пароль", "пароля", "архив", "архиву", "для", "архива", "парол", "pass"}
 
 
@@ -293,7 +293,7 @@ def frames(video, d):
     fd = d / "frames"
     fd.mkdir(parents=True, exist_ok=True)
     r = subprocess.run(["ffmpeg", "-nostdin", "-skip_frame", "nokey", "-i", str(video), "-vf",
-                        "select='gt(scene,0.3)+isnan(prev_selected_t)',scale=1280:-2,showinfo", "-fps_mode", "vfr", "-q:v", "4",
+                        "select='gt(scene,0.2)+isnan(prev_selected_t)+gte(t-prev_selected_t,30)',scale='min(1920,iw)':-2,showinfo", "-fps_mode", "vfr", "-q:v", "2",
                         str(fd / "f%05d.jpg")], capture_output=True, text=True)
     times = [float(x) for x in re.findall(r"pts_time:([\d.]+)", r.stderr)]
     for i, f in enumerate(sorted(fd.glob("f*.jpg"))):
@@ -429,7 +429,7 @@ def fetch_item(kind, ref, rel, tmp):
         if lines:
             subs.append(lines)
     md = tmp / "media"
-    fmt = "bv*[height<=720]+ba/b[height<=720]/b" if FRAMES else "ba/b"
+    fmt = "bv*[height<=1080]+ba/b[height<=1080]/b" if FRAMES else "ba/b"
     run(["yt-dlp", "--yes-playlist", "-f", fmt, "--restrict-filenames", "-o",
          str(md / "%(playlist_index|)s%(playlist_index& - |)s%(title).80s.%(ext)s"), ref])
     files = sorted((x for x in md.rglob("*") if x.suffix.lower() in MEDIA), key=natkey)
