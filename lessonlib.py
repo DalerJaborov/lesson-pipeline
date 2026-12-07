@@ -5,7 +5,7 @@ Env: LESSON_URL, LESSON_IDX, LESSON_MODEL (turbo|small|medium|large), LESSON_LAN
 Output: out/<course>/<NN-lesson>/{transcript.txt, frames/}, out/<course>/_course.md, out/<course>/_extras/ (docs, links, other files)
 Each file is processed one by one (download -> text -> frames -> delete) so the 14 GB runner disk is never a problem.
 """
-import hashlib, json, os, random, re, shutil, subprocess, sys, time, unicodedata, urllib.parse, urllib.request
+import hashlib, tempfile, json, os, random, re, shutil, subprocess, sys, time, unicodedata, urllib.parse, urllib.request
 from pathlib import Path
 
 OUT, WORK = Path("out"), Path("work")
@@ -157,6 +157,33 @@ def is_media(p):
     return r.returncode == 0 and r.stdout.strip() not in ("", "N/A")
 
 
+def pdf_text(p):
+    """PDF -> text: pdftotext, then pypdf, then OCR of the pages (password may be a picture)."""
+    try:
+        r = subprocess.run(["pdftotext", "-layout", str(p), "-"], capture_output=True, text=True, timeout=120)
+        if r.returncode == 0 and len(r.stdout.strip()) > 3:
+            return r.stdout
+    except Exception:
+        pass
+    try:
+        import pypdf
+        t = chr(10).join((pg.extract_text() or "") for pg in pypdf.PdfReader(str(p)).pages[:10])
+        if len(t.strip()) > 3:
+            return t
+    except Exception:
+        pass
+    try:
+        td = Path(tempfile.mkdtemp(prefix="pdfocr-"))
+        subprocess.run(["pdftoppm", "-r", "150", "-l", "3", "-png", str(p), str(td / "pg")], capture_output=True, timeout=120)
+        t = ""
+        for img in sorted(td.glob("pg*.png")):
+            t += subprocess.run(["tesseract", str(img), "-", "-l", "rus+eng"], capture_output=True, text=True, timeout=120).stdout + chr(10)
+        shutil.rmtree(td, ignore_errors=True)
+        return t
+    except Exception:
+        return ""
+
+
 def doc_words(p):
     try:
         t = ""
@@ -165,7 +192,21 @@ def doc_words(p):
             t = re.sub(r"<[^>]+>", " ", zipfile.ZipFile(p).read("word/document.xml").decode("utf-8", "ignore"))
         elif p.suffix.lower() in {".txt", ".md", ".csv"}:
             t = p.read_text(encoding="utf-8", errors="ignore")
-        return [w for w in re.split(r"[\s:;,\"'«»()=]+", t) if len(w) >= 3 and w.lower() not in SKIP_WORDS]
+        elif p.suffix.lower() == ".pdf":
+            t = pdf_text(p)
+        words = [w for w in re.split(r"[\s:;,\"'«»()=]+", t) if len(w) >= 3 and w.lower() not in SKIP_WORDS]
+        # words right after "пароль/password" first (most likely the real password), no duplicates
+        hint = []
+        for m in re.finditer(r"(?:парол[ьяю]?|password|pass)\s*[:\-–—=]?\s*(\S+)", t, re.I):
+            w0 = m.group(1).strip(".,;:!?)\"'«»")
+            if len(w0) >= 3 and w0.lower() not in SKIP_WORDS:
+                hint.append(w0)
+        out, seen = [], set()
+        for w in hint + words:
+            if w and w not in seen:
+                seen.add(w)
+                out.append(w)
+        return out
     except Exception:
         return []
 
@@ -177,7 +218,7 @@ def unpack(arc, dest, passwords):
     ex = dest / ("x_" + safe(arc.stem))
     if run([sz, "x", "-y", "-p", f"-o{ex}", str(arc)], stdin=subprocess.DEVNULL, capture_output=True).returncode == 0:
         return ex
-    for pw in passwords[:80]:
+    for pw in passwords[:120]:
         shutil.rmtree(ex, ignore_errors=True)
         if run([sz, "x", "-y", f"-p{pw}", f"-o{ex}", str(arc)], capture_output=True).returncode == 0:
             log("archive opened with a password found in a neighbouring document:", arc.name)
