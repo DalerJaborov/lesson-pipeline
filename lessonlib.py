@@ -5,7 +5,7 @@ Env: LESSON_URL, LESSON_IDX, LESSON_MODEL (turbo|small|medium|large), LESSON_LAN
 Output: out/<course>/<NN-lesson>/{transcript.txt, frames/}, out/<course>/_course.md, out/<course>/_extras/ (docs, links, other files)
 Each file is processed one by one (download -> text -> frames -> delete) so the 14 GB runner disk is never a problem.
 """
-import json, os, random, re, shutil, subprocess, sys, time, urllib.parse, urllib.request
+import hashlib, json, os, random, re, shutil, subprocess, sys, time, unicodedata, urllib.parse, urllib.request
 from pathlib import Path
 
 OUT, WORK = Path("out"), Path("work")
@@ -48,6 +48,26 @@ def mmss(t):
 
 def pause(a=2.0, b=6.0):
     time.sleep(random.uniform(a, b))
+
+
+# ---------------------------------------------------------------- resume: what the window says is already done
+def hkey(s):
+    """Short stable fingerprint of an item/lesson key (the window computes the same). Names never travel in the clear."""
+    return hashlib.sha256(unicodedata.normalize("NFC", str(s)).encode("utf-8")).hexdigest()[:10]
+
+
+def load_skip(path=None):
+    """-> {"items": {hash: lessons_count}, "lessons": {hash}} from the decrypted file (LESSON_SKIP_FILE); empty if none."""
+    path = path or os.environ.get("LESSON_SKIP_FILE", "")
+    out = {"items": {}, "lessons": set()}
+    if path and Path(path).is_file():
+        try:
+            d = json.loads(Path(path).read_text(encoding="utf-8"))
+            out["items"] = {str(k): int(v) for k, v in d.get("items", {}).items()}
+            out["lessons"] = set(map(str, d.get("lessons", [])))
+        except Exception as e:
+            log("skip list unreadable, processing everything:", repr(e))
+    return out
 
 
 # ---------------------------------------------------------------- polite downloading (anti-block)
@@ -305,6 +325,7 @@ class Course:
         log(f"done {name}: {mmss(dur)} audio, {words} words, {nf} frames, {int(time.time() - t0)}s")
 
     def handle(self, p, rel, tmp, depth=0):
+        self.cur_key = Path(rel).as_posix()  # stable id of the lesson inside the course (used by resume)
         suf = p.suffix.lower()
         if suf in ARCH and depth < 3:
             ex = unpack(p, tmp, self.passwords)

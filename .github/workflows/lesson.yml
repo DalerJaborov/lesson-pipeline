@@ -15,6 +15,9 @@ on:
       frames:
         description: "Extract screen frames at scene changes (true/false)"
         default: "true"
+      skip:
+        description: "(encrypted by the window) lessons already finished earlier; leave empty"
+        default: ""
 jobs:
   fetch:
     name: fetch
@@ -35,6 +38,7 @@ jobs:
         id: go
         env:
           LESSON_URL_ENC: ${{ inputs.url }}
+          LESSON_SKIP_ENC: ${{ inputs.skip }}
           LESSON_PASS: ${{ secrets.LESSON_PASS }}
           LESSON_FRAMES: ${{ inputs.frames }}
         run: |
@@ -42,6 +46,10 @@ jobs:
           LESSON_URL="$(printf '%s' "$LESSON_URL_ENC" | openssl enc -d -aes-256-cbc -pbkdf2 -a -A -pass env:LESSON_PASS)"
           echo "::add-mask::$LESSON_URL"
           export LESSON_URL
+          if [ -n "$LESSON_SKIP_ENC" ]; then
+            printf '%s' "$LESSON_SKIP_ENC" | openssl enc -d -aes-256-cbc -pbkdf2 -a -A -pass env:LESSON_PASS > skip.json
+            export LESSON_SKIP_FILE=skip.json
+          fi
           python -u fetch.py > fetch.log 2>&1
       - name: Collect log
         if: always()

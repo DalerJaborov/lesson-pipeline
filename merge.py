@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Stage 3 (merge): chunks -> one clean transcript per lesson + course index."""
+"""Stage 3 (merge): chunks -> one clean transcript per lesson + course index + out/_state.json for the window (resume).
+_state.json lesson kinds: ok (has text) | silent (no speech, the reason is in the note) | bad (some chunks were not transcribed)."""
 import json
 from collections import Counter
 from pathlib import Path
@@ -11,10 +12,14 @@ def main():
     meta = json.load(open("meta.json", encoding="utf-8"))
     course = L.Course(meta["course"] or "course")
     course.other, course.links = meta["other"], meta["links"]
+    state = {"course": course.dir.name, "lessons": [], "items": meta.get("items", {}), "skipped": meta.get("skipped", {})}
     for rec in meta["lessons"]:
         lid = rec["lid"]
+        info = {"key": rec.get("key", lid), "item": rec.get("item", ""), "lid": lid, "kind": "ok", "warn": ""}
         if rec["done"]:
-            course.rows.append((*rec["row"], rec["frames"], "-"))
+            row = (*rec["row"], rec["frames"], "-")
+            course.rows.append(row)
+            state["lessons"].append({**info, "row": list(row)})
             continue
         segs, langs, dbs = [], Counter(), []
         for p in sorted(Path("parts").glob(f"{lid}__*.json")):
@@ -40,11 +45,20 @@ def main():
             if rec.get("ocr"):
                 note += f"; screen text from {rec['ocr']} frames"
             (course.dir / lid / "transcript.txt").write_text(f"# {rec['name']} ({lang}, {L.mmss(rec['dur'])})\n\n({note})\n", encoding="utf-8")
+            info["kind"] = "silent"
         if missing:
             L.log(f"WARNING {lid}: {missing} chunk(s) missing")
-            course.other.append(f"{lid}: {missing} audio chunk(s) were not transcribed")
-        course.rows.append((lid, L.mmss(rec["dur"]), lang, sum(len(x.split()) for _, x in segs), rec["frames"], note))
+            info["warn"] = f"{lid}: {missing} audio chunk(s) were not transcribed"
+            course.other.append(info["warn"])
+            info["kind"] = "bad"
+            note = (note + "; " if note != "-" else "") + f"{missing} chunk(s) not transcribed - run the link again"
+        row = (lid, L.mmss(rec["dur"]), lang, sum(len(x.split()) for _, x in segs), rec["frames"], note)
+        course.rows.append(row)
+        state["lessons"].append({**info, "row": list(row)})
     course.finish()
+    state["new"] = len(state["lessons"])
+    Path("out").mkdir(exist_ok=True)
+    Path("out/_state.json").write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
     L.log("merged", len(course.rows), "lesson(s)")
 
 

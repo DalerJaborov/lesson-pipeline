@@ -2,3 +2,4 @@ out/
 work/
 *.enc
 *.tgz
+__pycache__/

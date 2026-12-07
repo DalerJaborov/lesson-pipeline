@@ -11,7 +11,8 @@ CHUNK = 300  # seconds
 TARGET = int(os.environ.get("LESSON_SHARD_MIN", "8")) * 60  # audio per runner
 MAXK = 18
 AUDIO = Path("audio")
-meta = {"course": None, "lessons": [], "other": [], "links": []}
+meta = {"course": None, "lessons": [], "other": [], "links": [], "items": {}, "skipped": {"items": 0, "lessons": 0}}
+SKIP = {"items": {}, "lessons": set()}  # filled in main() from the encrypted list the window sends (already finished lessons)
 
 
 def split_audio(p, lid):
@@ -49,10 +50,15 @@ def split_audio(p, lid):
 class PCourse(L.Course):
     def lesson(self, p, label, subs=None):
         self.n += 1
+        key = getattr(self, "cur_key", None) or str(label)
+        if L.hkey(key) in SKIP["lessons"]:  # finished earlier: no download of audio, no cutting, no frames; keeps its number
+            meta["skipped"]["lessons"] += 1
+            L.log(f"#{self.n:02d} ready earlier, skipped")
+            return
         name = L.safe(Path(label).stem)
         lid = f"{self.n:02d}-{name}"
         d = self.dir / lid
-        rec = {"lid": lid, "name": name, "dur": 0.0, "chunks": [], "frames": 0, "done": False}
+        rec = {"lid": lid, "name": name, "key": key, "item": getattr(self, "cur_item", ""), "dur": 0.0, "chunks": [], "frames": 0, "done": False}
         t0 = time.time()
         if subs:
             segs = L.clean(subs, self.links, lid)
@@ -85,12 +91,32 @@ def main():
     meta["course"] = name or "course"
     items.sort(key=lambda it: (Path(it[0]).suffix.lower() not in L.DOCS, L.natkey(it[0])))
     L.log(f"{len(items)} item(s) in '{course.dir.name}'")
+    SKIP.update(L.load_skip())
+    is_doc = lambda rel: Path(rel).suffix.lower() in L.DOCS
+    pending = [it for it in items if not is_doc(it[0]) and L.hkey(Path(it[0]).as_posix()) not in SKIP["items"]]
+    L.log(f"already done earlier: {len(SKIP['items'])} item(s), {len(SKIP['lessons'])} lesson(s); to process: {len(pending)} item(s)")
     for n, (rel, kind, ref) in enumerate(items, 1):
+        ikey = Path(rel).as_posix()
+        if L.hkey(ikey) in SKIP["items"] and not (is_doc(rel) and pending):  # whole item finished earlier: do not even download it
+            # (documents are still fetched when something is left to do: archive passwords live in them)
+            course.n += SKIP["items"][L.hkey(ikey)]
+            meta["skipped"]["items"] += 1
+            meta["skipped"]["lessons"] += SKIP["items"][L.hkey(ikey)]
+            L.log(f"[{n}/{len(items)}] ready earlier, skipped")
+            continue
+        if is_doc(rel) and not pending:  # documents are only needed (archive passwords) when something is still to be processed
+            L.log(f"[{n}/{len(items)}] nothing new, document skipped")
+            continue
         tmp = L.WORK / f"i{n}"
+        o0, l0, bad = len(course.other), len(course.links), False
+        course.cur_item = ikey
         try:
             L.log(f"[{n}/{len(items)}] {rel}")
-            for p, label, subs in L.fetch_item(kind, ref, Path(rel), tmp):
+            got = L.fetch_item(kind, ref, Path(rel), tmp)
+            bad = not got  # nothing came out of the download
+            for p, label, subs in got:
                 if subs is not None:
+                    course.cur_key = f"{ikey}/{label}"
                     course.lesson(p, str(label), subs)
                     p.unlink(missing_ok=True)
                 else:
@@ -98,8 +124,12 @@ def main():
         except Exception as e:
             L.log("FAILED", rel, repr(e))
             course.other.append(f"{rel}  (error: {e!r})"[:300])
+            bad = True
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+        new_other = course.other[o0:]
+        bad = bad or any(re.search(r"\((error:|archive not opened|not a playable)", x) for x in new_other)
+        meta["items"][ikey] = {"bad": bad, "other": new_other, "links": course.links[l0:]}
         if kind == "url":
             L.pause(2, 6)
     meta["other"], meta["links"] = course.other, course.links
