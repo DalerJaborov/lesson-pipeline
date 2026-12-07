@@ -15,6 +15,74 @@ meta = {"course": None, "lessons": [], "other": [], "links": [], "items": {}, "s
 SKIP = {"items": {}, "lessons": set()}  # filled in main() from the encrypted list the window sends (already finished lessons)
 
 
+# Speed model for the split with the owner's video card (measured 07.12.2026, 10 min of Russian speech, large-v3-turbo):
+# GTX 1660 Ti, int8_float16 + batched = 3.2 s per audio minute; the same model on 4 CPU threads = 33 s per audio minute (a GitHub shard is about the same or slower).
+CPU_SEC_PER_MIN = 33.0   # one GitHub shard
+GPU_SEC_PER_MIN = 3.5    # the card, a little pessimistic
+GH_SETUP = 180.0         # runner start + pip + model load on GitHub, seconds
+PC_SETUP = 40.0          # download of the audio bundle + model load on the PC
+MIN_GAIN = 0.85          # the card is used only if the estimate says the run gets at least 15% shorter
+
+
+def shard_count(sec):
+    return max(1, min(MAXK, math.ceil(sec / TARGET)))
+
+
+def lpt(items, k):
+    """longest chunk first onto the least loaded runner -> (shards, loads); items: (lid, i, file, start, dur, lesson_dur)"""
+    loads, shards = [0.0] * k, [[] for _ in range(k)]
+    for x in sorted(items, key=lambda x: (-x[4], x[0], x[1])):
+        j = loads.index(min(loads))
+        shards[j].append(x)
+        loads[j] += x[4]
+    return shards, loads
+
+
+def est_github(items):
+    """seconds until the slowest GitHub shard is done (real chunk distribution, not an average: 28 chunks on 18 runners still means 2 chunks on one)"""
+    if not items:
+        return 0.0
+    _, loads = lpt(items, shard_count(sum(x[4] for x in items)))
+    return GH_SETUP + max(loads) / 60 * CPU_SEC_PER_MIN
+
+
+def est_pc(items):
+    return PC_SETUP + sum(x[4] for x in items) / 60 * GPU_SEC_PER_MIN if items else 0.0
+
+
+def take_share(flat, share):
+    """-> (card chunks, github chunks): the longest chunks go to the card until `share` seconds are filled"""
+    pc, rest, got = [], [], 0.0
+    for x in sorted(flat, key=lambda x: (-x[4], x[0], x[1])):
+        if got + x[4] <= share + 1e-6 or not pc:
+            pc.append(x)
+            got += x[4]
+        else:
+            rest.append(x)
+    return pc, rest
+
+
+def split_pc(flat, mode):
+    """flat: [(lid, i, file, start, dur, lesson_dur)] -> (chunks for the owner's PC, chunks for GitHub).
+    mode: off (default) | all (everything on the card, no GitHub shards) | auto (split so that both sides finish together; only if it pays off)."""
+    mode = (mode or "off").strip().lower()
+    if mode == "off" or not flat:
+        return [], list(flat)
+    if mode == "all":
+        return list(flat), []
+    total = sum(x[4] for x in flat)
+    base = est_github(flat)
+    plans = {}
+    for pct in range(5, 101, 5):
+        pc, rest = take_share(flat, total * pct / 100)
+        plans[pct] = (max(est_pc(pc), est_github(rest)), pc, rest)
+    best = min(t for t, _, _ in plans.values())
+    if best > base * MIN_GAIN:
+        return [], list(flat)
+    pct = min(p for p, (t, _, _) in plans.items() if t <= best * 1.03 and t <= base * MIN_GAIN)  # smallest share within 3% of the best estimate (less reliance on the PC)
+    return plans[pct][1], plans[pct][2]
+
+
 def split_audio(p, lid):
     wav = L.WORK / f"{lid}.wav"
     wav.parent.mkdir(parents=True, exist_ok=True)
@@ -137,22 +205,22 @@ def main():
         if kind == "url":
             L.pause(2, 6)
     meta["other"], meta["links"] = course.other, course.links
-    # balance chunks across runners
+    # balance chunks across runners (and, when the owner switched it on, his video card)
     flat = [(l["lid"], i, c["f"], c["s"], c["d"], l["dur"]) for l in meta["lessons"] for i, c in enumerate(l["chunks"])]
     total = sum(x[4] for x in flat)
-    k = max(1, min(MAXK, math.ceil(total / TARGET)))
-    loads, shards = [0.0] * k, [[] for _ in range(k)]
-    for lid, i, f, s, d, ldur in sorted(flat, key=lambda x: -x[4]):
-        j = loads.index(min(loads))
-        shards[j].append([lid, i, f, s, round(ldur, 1)])  # 5th field: lesson length, shard.py does short lessons first
-        loads[j] += d
-    (AUDIO / "shards.json").write_text(json.dumps({"shards": shards}), encoding="utf-8")
+    pc_items, rest = split_pc(flat, os.environ.get("LESSON_PC", "off"))
+    gh_total = sum(x[4] for x in rest)
+    k = max(1, min(MAXK, math.ceil(gh_total / TARGET))) if (rest or not pc_items) else 0
+    shards = [[[lid, i, f, s, round(ldur, 1)] for lid, i, f, s, d, ldur in sh] for sh in lpt(rest, k)[0]]  # 5th field: lesson length, shard.py does short lessons first
+    pc = [[lid, i, f, s, round(ldur, 1)] for lid, i, f, s, d, ldur in pc_items]
+    (AUDIO / "shards.json").write_text(json.dumps({"shards": shards, "pc": pc}), encoding="utf-8")
     Path("meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
-    L.log(f"audio total {L.mmss(total)} in {len(flat)} chunks -> {k} runner(s)")
+    L.log(f"audio total {L.mmss(total)} in {len(flat)} chunks -> {k} runner(s)" + (f" + owner's video card: {len(pc)} chunk(s), {L.mmss(total - gh_total)}" if pc else ""))
     gho = os.environ.get("GITHUB_OUTPUT")
     if gho:
         with open(gho, "a") as f:
-            f.write("matrix=" + json.dumps({"shard": list(range(k))}) + "\n")
+            f.write("matrix=" + json.dumps({"shard": list(range(max(k, 1)))}) + "\n")  # a matrix may not be empty; the shard job is skipped when k == 0
+            f.write(f"k={k}\npc={'true' if pc else 'false'}\n")
 
 
 if __name__ == "__main__":

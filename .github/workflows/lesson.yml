@@ -18,6 +18,9 @@ on:
       skip:
         description: "(encrypted by the window) lessons already finished earlier; leave empty"
         default: ""
+      pc:
+        description: "off | auto | all: let the owner's PC (video card) take a share of the audio; the window then merges. Leave off."
+        default: "off"
 jobs:
   fetch:
     name: fetch
@@ -25,6 +28,8 @@ jobs:
     timeout-minutes: 300
     outputs:
       matrix: ${{ steps.go.outputs.matrix }}
+      k: ${{ steps.go.outputs.k }}
+      pc: ${{ steps.go.outputs.pc }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -41,6 +46,7 @@ jobs:
           LESSON_SKIP_ENC: ${{ inputs.skip }}
           LESSON_PASS: ${{ secrets.LESSON_PASS }}
           LESSON_FRAMES: ${{ inputs.frames }}
+          LESSON_PC: ${{ inputs.pc }}
         run: |
           mkdir -p out
           LESSON_URL="$(printf '%s' "$LESSON_URL_ENC" | openssl enc -d -aes-256-cbc -pbkdf2 -a -A -pass env:LESSON_PASS)"
@@ -90,6 +96,7 @@ jobs:
 
   shard:
     needs: fetch
+    if: ${{ needs.fetch.outputs.k != '0' }}
     runs-on: ubuntu-latest
     timeout-minutes: 355
     strategy:
@@ -146,7 +153,8 @@ jobs:
 
   merge:
     needs: [fetch, shard]
-    if: ${{ always() && needs.fetch.result == 'success' }}
+    # with the owner's video card (pc == true) the window merges: it holds the card's share of the texts
+    if: ${{ always() && needs.fetch.result == 'success' && needs.fetch.outputs.pc != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

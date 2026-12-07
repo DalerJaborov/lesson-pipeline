@@ -269,12 +269,41 @@ def write_transcript(d, name, lang, dur, segs):
 _model = {"m": None}
 
 
+def add_cuda_dll_dirs():
+    """Windows: cuBLAS/cuDNN come as pip wheels (nvidia-cublas-cu12, nvidia-cudnn-cu12) -> put their bin folders on the DLL path."""
+    try:
+        import nvidia
+    except ImportError:
+        return
+    for base in list(nvidia.__path__):
+        for sub in os.listdir(base):
+            b = os.path.join(base, sub, "bin")
+            if os.path.isdir(b):
+                if hasattr(os, "add_dll_directory"):
+                    os.add_dll_directory(b)
+                os.environ["PATH"] = b + os.pathsep + os.environ.get("PATH", "")
+
+
+def model_ref():
+    """Hugging Face id, or a local folder LESSON_MODELS_DIR/<name> if the owner's PC has the model already (no download)."""
+    name = os.environ.get("LESSON_MODEL", "turbo")
+    local = os.environ.get("LESSON_MODELS_DIR", "")
+    if local and (Path(local) / name / "model.bin").is_file():
+        return str(Path(local) / name)
+    return MODELS.get(name, name)
+
+
 def get_model():
+    """LESSON_DEVICE=cuda -> the owner's graphics card (int8_float16: measured best on GTX 1660 Ti; plain float16 is 3x slower there); default = CPU int8 (GitHub)."""
     if _model["m"] is None:
         from faster_whisper import WhisperModel
-        mid = MODELS.get(os.environ.get("LESSON_MODEL", "turbo"), os.environ.get("LESSON_MODEL"))
+        mid = model_ref()
         log("loading model", mid)
-        _model["m"] = WhisperModel(mid, device="cpu", compute_type="int8", cpu_threads=os.cpu_count())
+        if os.environ.get("LESSON_DEVICE", "cpu") == "cuda":
+            add_cuda_dll_dirs()
+            _model["m"] = WhisperModel(mid, device="cuda", compute_type="int8_float16")
+        else:
+            _model["m"] = WhisperModel(mid, device="cpu", compute_type="int8", cpu_threads=os.cpu_count())
     return _model["m"]
 
 
@@ -435,7 +464,9 @@ def fetch_item(kind, ref, rel, tmp):
     if kind == "encbundle":
         import tarfile
         enc = tmp / "bundle.enc"
-        if not download(ref, enc):
+        if ref.startswith("file:"):  # the owner's PC runs the whole pipeline itself (video card): bundle is a local file, nothing is uploaded
+            shutil.copy(urllib.request.url2pathname(urllib.parse.urlparse(ref).path), enc)
+        elif not download(ref, enc):
             return []
         tar = tmp / "bundle.tar"
         r = subprocess.run(["openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-pass", "env:LESSON_PASS", "-in", str(enc), "-out", str(tar)])
