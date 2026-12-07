@@ -5,6 +5,7 @@ import json
 from collections import Counter
 from pathlib import Path
 
+import glob
 import lessonlib as L
 
 
@@ -22,14 +23,14 @@ def main():
             state["lessons"].append({**info, "row": list(row)})
             continue
         segs, langs, dbs = [], Counter(), []
-        for p in sorted(Path("parts").glob(f"{lid}__*.json")):
+        for p in sorted(Path("parts").glob(f"{glob.escape(lid)}__*.json")):
             d = json.loads(p.read_text(encoding="utf-8"))
             segs += [(t, x) for t, x in d["segs"]]
             if d["lang"]:
                 langs[d["lang"]] += 1
             if d.get("db") is not None:
                 dbs.append(d["db"])
-        missing = len(rec["chunks"]) - len(list(Path("parts").glob(f"{lid}__*.json")))
+        missing = len(rec["chunks"]) - len(list(Path("parts").glob(f"{glob.escape(lid)}__*.json")))
         segs.sort(key=lambda a: a[0])
         top = langs.most_common(2)
         lang = "?" if not top else (top[0][0] if len(top) == 1 or top[1][1] < 0.25 * sum(langs.values()) else "+".join(sorted(a for a, _ in top)))
