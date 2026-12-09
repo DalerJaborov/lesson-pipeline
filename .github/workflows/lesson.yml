@@ -177,7 +177,8 @@ jobs:
           for f in enc/part-*.enc; do
             openssl enc -d -aes-256-cbc -pbkdf2 -pass env:LESSON_PASS -in "$f" -out p.tgz && tar xzf p.tgz --strip-components=1 -C parts
           done
-          python -u merge.py > merge.log 2>&1
+          # the run log of a public repo is public: on failure print ONLY the error type and the code places, never the text (it may hold lesson names)
+          python -u merge.py > merge.log 2>&1 || { echo "merge.py failed:"; grep -E '^ +File "' merge.log | tail -6 | sed -E 's/^ +//'; grep -E '^[A-Za-z_.]+(Error|Exception)' merge.log | sed -E 's/[:(].*//' | tail -2; exit 1; }
           mkdir -p out/_logs && cp parts/log-*.txt out/_logs/ 2>/dev/null || true
           cp merge.log out/_logs/merge.txt
       - name: Pack (encrypted)
