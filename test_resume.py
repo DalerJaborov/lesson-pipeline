@@ -43,6 +43,7 @@ def run_fetch(skip):
     L.resolve = lambda url: ("Fake Course", list(ITEMS))
     L.fetch_item = fake_fetch_item
     L.is_media = lambda p: True
+    L.has_audio = lambda p: True  # the fake files are not real media
     L.pause = lambda *a: None
     F.split_audio = fake_split
     F.main()

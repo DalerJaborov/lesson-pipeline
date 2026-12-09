@@ -22,6 +22,16 @@ def main():
             course.rows.append(row)
             state["lessons"].append({**info, "row": list(row)})
             continue
+        if rec.get("bad"):  # fetch.py could not process this file (broken / audio extraction failed): marked, the other lessons go on
+            note = f"file could not be processed ({rec['bad']}) - run the link again"
+            (course.dir / lid).mkdir(parents=True, exist_ok=True)
+            (course.dir / lid / "transcript.txt").write_text(f"# {rec['name']} (?, {L.mmss(rec['dur'])})\n\n({note})\n", encoding="utf-8")
+            info.update(kind="bad", warn=f"{lid}: {rec['bad']}")
+            course.other.append(info["warn"])
+            row = (lid, L.mmss(rec["dur"]), "?", 0, rec["frames"], note)
+            course.rows.append(row)
+            state["lessons"].append({**info, "row": list(row)})
+            continue
         segs, langs, dbs = [], Counter(), []
         for p in sorted(Path("parts").glob(f"{glob.escape(lid)}__*.json")):
             d = json.loads(p.read_text(encoding="utf-8"))

@@ -59,14 +59,16 @@ jobs:
           python -u fetch.py > fetch.log 2>&1
       - name: Collect log
         if: always()
-        run: mkdir -p out/_logs && cp fetch.log out/_logs/fetch.txt 2>/dev/null || true
+        run: |
+          mkdir -p out/_logs && cp fetch.log out/_logs/fetch.txt 2>/dev/null || true
+          df -h . | tail -1
       - name: Pack on failure (encrypted)
         if: failure()
         env:
           LESSON_PASS: ${{ secrets.LESSON_PASS }}
         run: |
-          tar czf result.tgz out
-          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:LESSON_PASS -in result.tgz -out result.enc
+          set -o pipefail
+          tar czf - out 2>/dev/null | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:LESSON_PASS -out result.enc
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -77,10 +79,14 @@ jobs:
         env:
           LESSON_PASS: ${{ secrets.LESSON_PASS }}
         run: |
-          tar czf base.tgz out meta.json
-          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:LESSON_PASS -in base.tgz -out base.enc
-          tar czf audio.tgz audio
-          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:LESSON_PASS -in audio.tgz -out audio.enc
+          set -o pipefail
+          df -h . | tail -1
+          # stream tar -> openssl: no .tgz copy on disk; tar errors would print file names into the public log, so they go nowhere
+          tar czf - out meta.json 2>/dev/null | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:LESSON_PASS -out base.enc
+          rm -rf out meta.json
+          tar czf - audio 2>/dev/null | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:LESSON_PASS -out audio.enc
+          rm -rf audio
+          df -h . | tail -1
       - uses: actions/upload-artifact@v4
         with:
           name: base
@@ -116,8 +122,10 @@ jobs:
         env:
           LESSON_PASS: ${{ secrets.LESSON_PASS }}
         run: |
-          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:LESSON_PASS -in enc/audio.enc -out audio.tgz
-          tar xzf audio.tgz
+          set -o pipefail
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:LESSON_PASS -in enc/audio.enc | tar xzf - 2>/dev/null || { echo "audio unpack failed"; exit 1; }
+          rm -rf enc
+          df -h . | tail -1
       - uses: actions/cache@v4
         with:
           path: ~/.cache/huggingface
@@ -141,8 +149,8 @@ jobs:
           LESSON_PASS: ${{ secrets.LESSON_PASS }}
         run: |
           mkdir -p parts && cp shard.log parts/log-${{ matrix.shard }}.txt 2>/dev/null || true
-          tar czf part.tgz parts
-          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:LESSON_PASS -in part.tgz -out part-${{ matrix.shard }}.enc
+          set -o pipefail
+          tar czf - parts 2>/dev/null | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:LESSON_PASS -out part-${{ matrix.shard }}.enc
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -172,21 +180,31 @@ jobs:
         env:
           LESSON_PASS: ${{ secrets.LESSON_PASS }}
         run: |
-          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:LESSON_PASS -in enc/base.enc -out base.tgz && tar xzf base.tgz
+          set -o pipefail
+          df -h . | tail -1
+          # stream openssl -> tar and delete every .enc right after it is unpacked (one copy of the data on disk at a time); tar errors are not printed (file names)
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:LESSON_PASS -in enc/base.enc | tar xzf - 2>/dev/null || { echo "base unpack failed"; exit 1; }
+          rm -f enc/base.enc
           mkdir -p parts
           for f in enc/part-*.enc; do
-            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:LESSON_PASS -in "$f" -out p.tgz && tar xzf p.tgz --strip-components=1 -C parts
+            [ -e "$f" ] || continue
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:LESSON_PASS -in "$f" | tar xzf - --strip-components=1 -C parts 2>/dev/null || echo "one part could not be unpacked"
+            rm -f "$f"
           done
+          df -h . | tail -1
           # the run log of a public repo is public: on failure print ONLY the error type and the code places, never the text (it may hold lesson names)
           python -u merge.py > merge.log 2>&1 || { echo "merge.py failed:"; grep -E '^ +File "' merge.log | tail -6 | sed -E 's/^ +//'; grep -E '^[A-Za-z_.]+(Error|Exception)' merge.log | sed -E 's/[:(].*//' | tail -2; exit 1; }
           mkdir -p out/_logs && cp parts/log-*.txt out/_logs/ 2>/dev/null || true
           cp merge.log out/_logs/merge.txt
+          rm -rf parts enc
       - name: Pack (encrypted)
         env:
           LESSON_PASS: ${{ secrets.LESSON_PASS }}
         run: |
-          tar czf result.tgz out
-          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:LESSON_PASS -in result.tgz -out result.enc
+          set -o pipefail
+          df -h . | tail -1
+          tar czf - out 2>/dev/null | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:LESSON_PASS -out result.enc || { echo "pack failed"; exit 1; }
+          rm -rf out
       - uses: actions/upload-artifact@v4
         with:
           name: result

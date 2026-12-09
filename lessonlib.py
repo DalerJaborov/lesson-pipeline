@@ -5,7 +5,7 @@ Env: LESSON_URL, LESSON_IDX, LESSON_MODEL (turbo|small|medium|large), LESSON_LAN
 Output: out/<course>/<NN-lesson>/{transcript.txt, frames/}, out/<course>/_course.md, out/<course>/_extras/ (docs, links, other files)
 Each file is processed one by one (download -> text -> frames -> delete) so the 14 GB runner disk is never a problem.
 """
-import hashlib, tempfile, json, os, random, re, shutil, subprocess, sys, time, unicodedata, urllib.parse, urllib.request
+import hashlib, tempfile, json, os, random, re, shutil, subprocess, sys, time, unicodedata, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
 OUT, WORK = Path("out"), Path("work")
@@ -19,6 +19,8 @@ MODELS = {"turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo", "large": "Sys
 LANGS = ["ru", "en", "tg", "uz", "fa", "tr", "ar", "ur", "ps"]
 FRAMES = os.environ.get("LESSON_FRAMES", "true").lower() == "true"
 MAX_FRAMES = 400
+FRAME_W = 1280   # frames are only read by people/Claude: 1280 px wide and JPEG q3 (was 1920 / q2) cut the result size by roughly a half
+FRAME_Q = 3
 SKIP_WORDS = {"password", "пароль", "пароля", "архив", "архиву", "для", "архива", "парол", "pass"}
 
 
@@ -71,11 +73,25 @@ def load_skip(path=None):
 
 
 # ---------------------------------------------------------------- polite downloading (anti-block)
+class LinkClosed(RuntimeError):
+    """The link is dead for good (404/403/410/401 or a page without the expected data): retrying only wastes the runner time."""
+
+
+LINK_CLOSED = "ссылка закрыта, удалена или с паролем"
+CLOSED_CODES = {"401", "403", "404", "410"}
+
+
 def get_text(url, tries=6):
     for n in range(tries):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": UA})
             return urllib.request.urlopen(req, timeout=60).read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            if str(e.code) in CLOSED_CODES:
+                raise LinkClosed(LINK_CLOSED) from None
+            wait = min(300, 20 * 2 ** n) + random.uniform(0, 10)
+            log(f"page request failed (http {e.code}); retry in {wait:.0f}s")
+            time.sleep(wait)
         except Exception as e:
             wait = min(300, 20 * 2 ** n) + random.uniform(0, 10)
             log(f"page request failed ({e!r}); retry in {wait:.0f}s")
@@ -83,15 +99,21 @@ def get_text(url, tries=6):
     raise RuntimeError("cannot fetch page " + url)
 
 
+CURL_GUARD = ["--connect-timeout", "30", "--speed-limit", "10000", "--speed-time", "120"]  # a stalled transfer (< 10 KB/s for 2 min) is cut and retried
+
+
 def download(url, path, tries=6):
+    """True if saved. 404/403/410/401 -> LinkClosed at once (no retries); timeouts, 429, 5xx and network errors are retried with a growing pause."""
     path.parent.mkdir(parents=True, exist_ok=True)
     for n in range(tries):
-        r = subprocess.run(["curl", "-L", "-sS", "-A", UA, "-o", str(path), "-w", "%{http_code}", url],
+        r = subprocess.run(["curl", "-L", "-sS", *CURL_GUARD, "-A", UA, "-o", str(path), "-w", "%{http_code}", url],
                            capture_output=True, text=True)
         code = r.stdout.strip()
         if code == "200" and path.exists() and path.stat().st_size > 0:
             return True
         path.unlink(missing_ok=True)
+        if code in CLOSED_CODES:
+            raise LinkClosed(LINK_CLOSED)
         wait = min(300, 30 * 2 ** n) + random.uniform(0, 15)
         log(f"download http={code or r.stderr.strip()[:80]}; retry in {wait:.0f}s")
         time.sleep(wait)
@@ -102,14 +124,22 @@ def download(url, path, tries=6):
 def mailru_list(weblink, rel=Path(), depth=0):
     url = "https://cloud.mail.ru/public/" + urllib.parse.quote(weblink, safe="/")
     page = get_text(url)
-    base = re.search(r'"weblink_get":\{"count":"\d+","url":"([^"]+)"', page)[1]
+    m = re.search(r'"weblink_get":\{"count":"\d+","url":"([^"]+)"', page)
+    if not m:  # deleted / private / password page: no download base in the markup
+        raise LinkClosed(LINK_CLOSED)
+    base = m[1]
     k = page.find('"kind":"folder","type":"folder","public"')
     name, items = None, []
     if k >= 0:
         m = re.search(r'"public":\{"type":"folder","name":"((?:[^"\\]|\\.)*)"', page[k:k + 600])
         name = json.loads('"' + m[1] + '"') if m else None
         i = page.find('"list":[', k)
-        lst, _ = json.JSONDecoder().raw_decode(page[i + 7:])
+        if i < 0:
+            raise LinkClosed(LINK_CLOSED)
+        try:
+            lst, _ = json.JSONDecoder().raw_decode(page[i + 7:])
+        except ValueError:
+            raise LinkClosed(LINK_CLOSED) from None
         for it in lst:
             if it.get("kind") == "folder" and depth < 6:
                 pause(1, 3)
@@ -139,6 +169,8 @@ def yandex_list(key, path=None, rel=Path(), depth=0):
 
 def resolve(url):
     if "cloud.mail.ru" in url:
+        if "/public/" not in url:
+            raise LinkClosed(LINK_CLOSED)
         w = urllib.parse.unquote(url.split("/public/", 1)[1].split("?")[0].rstrip("/"))
         return mailru_list(w)
     if re.search(r"(disk\.yandex\.\w+|yadi\.sk)", url):
@@ -155,6 +187,96 @@ def is_media(p):
     r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(p)],
                        capture_output=True, text=True)
     return r.returncode == 0 and r.stdout.strip() not in ("", "N/A")
+
+
+def has_audio(p):
+    """True / False = the file has / has no audio track; None = ffprobe could not read it at all (broken file)."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(p)],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    return "audio" in r.stdout
+
+
+def media_duration(p):
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(p)], capture_output=True, text=True)
+    try:
+        return float(r.stdout.strip())
+    except ValueError:
+        return 0.0
+
+
+# multi-volume archives: name.part1.rar / name.part01.rar, name.7z.001, name.zip.001, name.z01 (+ name.zip), name.r00 (+ name.rar)
+VOL_PATTERNS = [
+    ("part", re.compile(r"^(?P<b>.+?)(?P<t>\.part0*(?P<i>\d+)\.rar)$", re.I)),
+    ("num", re.compile(r"^(?P<b>.+?)(?P<t>\.(?:7z|zip|rar)\.(?P<i>\d{3}))$", re.I)),
+    ("z", re.compile(r"^(?P<b>.+?)(?P<t>\.z(?P<i>\d{2}))$", re.I)),
+    ("r", re.compile(r"^(?P<b>.+?)(?P<t>\.r(?P<i>\d{2}))$", re.I)),
+]
+VOL_MAIN = {"z": re.compile(r"^(?P<b>.+?)(?P<t>\.zip)$", re.I), "r": re.compile(r"^(?P<b>.+?)(?P<t>\.rar)$", re.I)}  # the last / first file of such sets
+
+
+def vol_part(name):
+    """-> (kind, base, tail, index) for a numbered volume file name, else None."""
+    for kind, rx in VOL_PATTERNS:
+        m = rx.match(name)
+        if m:
+            return kind, m["b"], m["t"], int(m["i"])
+    return None
+
+
+def group_volumes(items):
+    """items [(rel, kind, ref)] -> [(members, entry)]: every multi-volume archive becomes ONE group (members in the order of the list,
+    entry = index of the file 7-Zip must be pointed at: part1 / .001 / the .zip next to .z01 / the .rar next to .r00); a normal item is ([item], None).
+    The group sits where its first member was."""
+    info, sets = {}, {}
+    for pos, (rel, kind, _) in enumerate(items):
+        rel = Path(rel)
+        if kind != "url":
+            continue
+        v = vol_part(rel.name)
+        if v:
+            k, b, t, i = v
+            gk = (str(rel.parent).lower(), k, (b + t[:-4] if k == "num" else b).lower())  # "num": .zip.001 and .7z.001 of one base are two sets
+            info[pos] = (gk, i, t, b)
+            sets.setdefault(gk, set()).add(pos)
+    for pos, (rel, kind, _) in enumerate(items):  # the lone .zip / .rar that belongs to a .z01 / .r00 set
+        rel = Path(rel)
+        if kind != "url" or pos in info:
+            continue
+        for k, rx in VOL_MAIN.items():
+            m = rx.match(rel.name)
+            gk = (str(rel.parent).lower(), k, m["b"].lower()) if m else None
+            if gk in sets:
+                info[pos] = (gk, 10 ** 6 if k == "z" else -1, m["t"], m["b"])
+                sets[gk].add(pos)
+                break
+    out, done = [], set()
+    for pos, it in enumerate(items):
+        if pos in done:
+            continue
+        if pos not in info:
+            out.append(([it], None))
+            continue
+        gk = info[pos][0]
+        members = sorted(sets[gk], key=lambda q: (info[q][1], q)) if gk[1] in ("part", "num") else sorted(sets[gk])
+        done |= set(members)
+        order = sorted(members, key=lambda q: (info[q][1], q))
+        out.append(([items[q] for q in order], 0 if gk[1] in ("part", "num", "r") else len(order) - 1))
+    return out
+
+
+def vol_local_name(rel):
+    """short ASCII local name that keeps the volume suffix 7-Zip looks for: v<hash of base>.part1.rar, v<hash>.7z.001 ..."""
+    name = Path(rel).name
+    v = vol_part(name)
+    if v:
+        return "v" + hkey(v[1].lower()) + v[2]
+    for rx in VOL_MAIN.values():
+        m = rx.match(name)
+        if m:
+            return "v" + hkey(m["b"].lower()) + m["t"]
+    return safe(name)
 
 
 def pdf_text(p):
@@ -363,7 +485,7 @@ def frames(video, d):
     fd = d / "frames"
     fd.mkdir(parents=True, exist_ok=True)
     r = subprocess.run(["ffmpeg", "-nostdin", "-skip_frame", "nokey", "-i", str(video), "-vf",
-                        "select='gt(scene,0.2)+isnan(prev_selected_t)+gte(t-prev_selected_t,30)',scale='min(1920,iw)':-2,showinfo", "-fps_mode", "vfr", "-q:v", "2",
+                        f"select='gt(scene,0.2)+isnan(prev_selected_t)+gte(t-prev_selected_t,30)',scale='min({FRAME_W},iw)':-2,showinfo", "-fps_mode", "vfr", "-q:v", str(FRAME_Q),
                         str(fd / "f%05d.jpg")], capture_output=True, text=True)
     times = [float(x) for x in re.findall(r"pts_time:([\d.]+)", r.stderr)]
     for i, f in enumerate(sorted(fd.glob("f*.jpg"))):
@@ -411,12 +533,17 @@ class Course:
         self.rows.append((f"{self.n:02d}-{name}", mmss(dur), lang, words, nf, int(time.time() - t0)))
         log(f"done {name}: {mmss(dur)} audio, {words} words, {nf} frames, {int(time.time() - t0)}s")
 
-    def handle(self, p, rel, tmp, depth=0):
+    def handle(self, p, rel, tmp, depth=0, volumes=()):
+        """volumes: the other volume files of a multi-volume archive; they are deleted as soon as it is unpacked (disk)."""
         self.cur_key = Path(rel).as_posix()  # stable id of the lesson inside the course (used by resume)
         suf = p.suffix.lower()
-        if suf in ARCH and depth < 3:
+        if suf in ARCH and depth < 3 or (depth == 0 and volumes):
             ex = unpack(p, tmp, self.passwords)
             log("archive", p.name, "->", "unpacked" if ex else "NOT unpacked")
+            if ex:
+                for v in volumes:
+                    Path(v).unlink(missing_ok=True)
+                p.unlink(missing_ok=True)
             if not ex:
                 self.other.append(f"{rel}  (archive not opened)")
                 return
@@ -428,7 +555,14 @@ class Course:
                 return
             for x in files:
                 if x.suffix.lower() in MEDIA or x.suffix.lower() in ARCH or x.suffix.lower() in {".docx", ".txt", ".md", ".pdf", ".pptx"}:
-                    self.handle(x, Path(rel).with_suffix("") / x.relative_to(ex), tmp, depth + 1)
+                    sub = Path(rel).with_suffix("") / x.relative_to(ex)
+                    try:  # one bad file must not drop the rest of the archive
+                        self.handle(x, sub, tmp, depth + 1)
+                    except LinkClosed:
+                        raise
+                    except Exception as e:
+                        log("file failed:", type(e).__name__)
+                        self.other.append(f"{sub}  (error: {type(e).__name__})")
         elif suf in MEDIA:
             if is_media(p):
                 self.lesson(p, rel.name if isinstance(rel, Path) else rel)
@@ -506,6 +640,23 @@ def fetch_item(kind, ref, rel, tmp):
          str(md / "%(playlist_index|)s%(playlist_index& - |)s%(title).80s.%(ext)s"), ref])
     files = sorted((x for x in md.rglob("*") if x.suffix.lower() in MEDIA), key=natkey)
     return [(x, x.name, subs[0] if len(files) == 1 and subs else None) for x in files]
+
+
+def fetch_volumes(group, entry, tmp):
+    """download ALL volumes of one archive into one folder under names 7-Zip can chain -> (path of the first volume, all paths).
+    Raises if any volume is missing: the caller marks the whole archive as failed."""
+    tmp.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for k, (rel, kind, ref) in enumerate(group):
+        if kind != "url":
+            raise RuntimeError("volume is not a plain file link")
+        dest = tmp / vol_local_name(rel)
+        if not download(ref, dest):
+            raise RuntimeError("a volume could not be downloaded")
+        paths.append(dest)
+        if k < len(group) - 1:
+            pause(1, 3)
+    return paths[entry], paths
 
 
 def ocr_frames(d):

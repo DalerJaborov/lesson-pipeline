@@ -117,7 +117,7 @@ def split_audio(p, lid):
 
 class PCourse(L.Course):
     def lesson(self, p, label, subs=None):
-        m = re.match(r"^(\d{1,3})~(?:[\w-]{11}~)?", Path(label).name)  # audio sent by the window ("NN~videoid~title.ogg"): keep ITS number
+        m = re.match(r"^(\d{1,3})~(?:[\w-]+~)?", Path(label).name)  # audio sent by the window ("NN~videoid~title.ogg"): keep ITS number (YouTube ids are 11 chars, Vimeo ids are digits: any length)
         if m:
             self.n = int(m[1]) - 1
             label = str(Path(label).parent / Path(label).name[m.end():])
@@ -139,11 +139,28 @@ class PCourse(L.Course):
             rec.update(done=True, dur=dur, row=[lid, L.mmss(dur), "subs", sum(len(x.split()) for _, x in segs)])
             L.log("using ready subtitles:", name)
         else:
-            dur, chunks, mean_db = split_audio(p, lid)
-            rec.update(dur=dur, chunks=chunks, db=mean_db)
-            L.log(f"{lid}: {L.mmss(dur)} -> {len(chunks)} chunks")
-        if L.FRAMES and p.suffix.lower() in L.VIDEO:
-            rec["frames"] = L.frames(p, d)
+            au = L.has_audio(p)
+            if au is None:  # ffprobe cannot read it: a broken file, only this lesson is lost
+                rec["bad"] = "file is damaged or unreadable"
+                L.log(f"{lid}: unreadable file")
+            elif au is False:  # no audio track at all: a silent screencast, frames + screen text only (merge.py writes the "no audio" note)
+                rec.update(dur=L.media_duration(p), db=None)
+                L.log(f"{lid}: no audio track, frames only")
+            else:
+                try:
+                    dur, chunks, mean_db = split_audio(p, lid)
+                    rec.update(dur=dur, chunks=chunks, db=mean_db)
+                    L.log(f"{lid}: {L.mmss(dur)} -> {len(chunks)} chunks")
+                except Exception as e:  # ffmpeg failed on this file: mark the lesson, go on with the others
+                    shutil.rmtree(AUDIO / lid, ignore_errors=True)
+                    (L.WORK / f"{lid}.wav").unlink(missing_ok=True)
+                    rec["bad"] = "audio could not be extracted"
+                    L.log(f"{lid}: audio extraction failed ({type(e).__name__})")
+        if L.FRAMES and p.suffix.lower() in L.VIDEO and not rec.get("bad"):
+            try:
+                rec["frames"] = L.frames(p, d)
+            except Exception as e:
+                L.log("frames failed", type(e).__name__)
             if rec["frames"] and (rec.get("db") is None or rec["db"] < -45):  # (almost) silent screencast: read the screen as text
                 try:
                     rec["ocr"] = L.ocr_frames(d)
@@ -167,41 +184,50 @@ def main():
     is_doc = lambda rel: Path(rel).suffix.lower() in L.DOCS
     pending = [it for it in items if not is_doc(it[0]) and L.hkey(Path(it[0]).as_posix()) not in SKIP["items"]]
     L.log(f"already done earlier: {len(SKIP['items'])} item(s), {len(SKIP['lessons'])} lesson(s); to process: {len(pending)} item(s)")
-    for n, (rel, kind, ref) in enumerate(items, 1):
+    units = L.group_volumes(items)  # a multi-volume archive (.part1.rar, .7z.001, .z01 ...) is ONE unit: all volumes are fetched together
+    for n, (grp, entry) in enumerate(units, 1):
+        rel, kind, ref = grp[entry or 0]
         ikey = Path(rel).as_posix()
-        if L.hkey(ikey) in SKIP["items"] and not (is_doc(rel) and pending):  # whole item finished earlier: do not even download it
+        ikeys = [Path(r).as_posix() for r, _, _ in grp]
+        if all(L.hkey(k) in SKIP["items"] for k in ikeys) and not (is_doc(rel) and pending):  # whole item finished earlier: do not even download it
             # (documents are still fetched when something is left to do: archive passwords live in them)
-            course.n += SKIP["items"][L.hkey(ikey)]
-            meta["skipped"]["items"] += 1
-            meta["skipped"]["lessons"] += SKIP["items"][L.hkey(ikey)]
-            L.log(f"[{n}/{len(items)}] ready earlier, skipped")
+            cnt = sum(SKIP["items"][L.hkey(k)] for k in ikeys)
+            course.n += cnt
+            meta["skipped"]["items"] += len(grp)
+            meta["skipped"]["lessons"] += cnt
+            L.log(f"[{n}/{len(units)}] ready earlier, skipped")
             continue
         if is_doc(rel) and not pending:  # documents are only needed (archive passwords) when something is still to be processed
-            L.log(f"[{n}/{len(items)}] nothing new, document skipped")
+            L.log(f"[{n}/{len(units)}] nothing new, document skipped")
             continue
         tmp = L.WORK / f"i{n}"
         o0, l0, bad = len(course.other), len(course.links), False
         course.cur_item = ikey
         try:
-            L.log(f"[{n}/{len(items)}] {rel}")
-            got = L.fetch_item(kind, ref, Path(rel), tmp)
-            bad = not got  # nothing came out of the download
-            for p, label, subs in got:
-                if subs is not None:
-                    course.cur_key = f"{ikey}/{label}"
-                    course.lesson(p, str(label), subs)
-                    p.unlink(missing_ok=True)
-                else:
-                    course.handle(p, Path(label), tmp)
+            L.log(f"[{n}/{len(units)}] {rel}" + (f" (+{len(grp) - 1} more volume(s))" if len(grp) > 1 else ""))
+            if entry is not None:
+                first, vols = L.fetch_volumes(grp, entry, tmp)
+                course.handle(first, Path(rel), tmp, volumes=[v for v in vols if v != first])
+            else:
+                got = L.fetch_item(kind, ref, Path(rel), tmp)
+                bad = not got  # nothing came out of the download
+                for p, label, subs in got:
+                    if subs is not None:
+                        course.cur_key = f"{ikey}/{label}"
+                        course.lesson(p, str(label), subs)
+                        p.unlink(missing_ok=True)
+                    else:
+                        course.handle(p, Path(label), tmp)
         except Exception as e:
-            L.log("FAILED", rel, repr(e))
-            course.other.append(f"{rel}  (error: {e!r})"[:300])
+            L.log("FAILED", type(e).__name__)
+            course.other.append(f"{rel}  (error: {e if isinstance(e, L.LinkClosed) else type(e).__name__})"[:300])
             bad = True
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         new_other = course.other[o0:]
         bad = bad or any(re.search(r"\((error:|archive not opened|not a playable)", x) for x in new_other)
-        meta["items"][ikey] = {"bad": bad, "other": new_other, "links": course.links[l0:]}
+        for k in ikeys:  # every volume is an item of its own for the window's resume list; the notes live on the entry volume
+            meta["items"][k] = {"bad": bad, "other": new_other if k == ikey else [], "links": course.links[l0:] if k == ikey else []}
         if kind == "url":
             L.pause(2, 6)
     meta["other"], meta["links"] = course.other, course.links
